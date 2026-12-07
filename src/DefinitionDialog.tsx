@@ -45,8 +45,9 @@ const highlighted = ".hljs-subst,.hljs-string,.hljs-comment,.hljs-regexp,.hljs-k
 function inCode(text: Text) {
   const kind = text.parentElement?.closest(highlighted);
   if (!kind || kind.matches(".hljs-subst")) return true;
-  // The highlighter reads a JSX attribute's {expression} as a string.
-  if (kind.matches(".hljs-string")) return kind.textContent!.startsWith("{");
+  // The highlighter reads a JSX attribute's {expression} as strings, split at its spaces and `=`.
+  // definitionNames already left out quoted attributes.
+  if (kind.matches(".hljs-string")) return !!kind.closest(".hljs-tag");
   // A lowercase JSX tag is an HTML element, defined nowhere in the worktree.
   if (kind.matches(".hljs-name")) return !/^[a-z][\w-]*$/.test(kind.textContent!);
   return false;

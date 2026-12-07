@@ -1,10 +1,28 @@
 import { hljs } from "diff2html/lib/ui/js/highlight.js-slim.js";
 import { getLanguage, mergeStreams, nodeStream } from "diff2html/lib/ui/js/highlight.js-helpers.js";
 import { parse } from "diff2html";
+import type { Mode } from "highlight.js";
 import { callTree } from "./call-tree-language";
 import { showCarriageReturns } from "./whitespace-diff";
 
 hljs.registerLanguage("call-tree", callTree);
+// highlight.js reads no comment in braces inside a parameter list and no regular expression in
+// `${}`, so the apostrophe in `({ ... // the look's id` or the quote in `${cell.replace(/"/g, '""')}`
+// opens a string that runs on to the next quote in the file.
+for (const name of ["javascript", "typescript"]) {
+  const define = hljs.getLanguage(name)!.rawDefinition!;
+  hljs.registerLanguage(name, () => {
+    const language = define();
+    const params: Mode[] = language.exports.PARAMS_CONTAINS;
+    const comment = params.find((mode) => mode.className === "comment")!;
+    params.find((mode) => String(mode.begin) === "/\\{/")!.contains!.push(comment);
+    const template = params.find((mode) => mode.begin === "`")!;
+    const subst = template.contains!.find((mode) => mode !== "self" && mode.className === "subst") as Mode;
+    // As at the top level, a slash starts a regular expression only after an operator.
+    subst.contains!.push({ begin: `(?:${hljs.RE_STARTERS_RE})\\s*`, relevance: 0, contains: [hljs.REGEXP_MODE] });
+    return language;
+  });
+}
 export { hljs };
 
 // The language the diff highlights a file in.

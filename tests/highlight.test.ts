@@ -95,6 +95,46 @@ test("a hunk that starts inside a doc comment keeps its prose out of the code", 
   assert.match(lines[3], /^<span class="hljs-keyword">function<\/span>/);
 });
 
+test("an apostrophe in a comment inside a parameter's braces leaves the code after it as code", () => {
+  for (const language of ["typescript", "javascript"]) {
+    const lines = highlightLines(
+      [
+        "export async function look({",
+        "  todoId,",
+        "}: {",
+        "  // The look's id. Only the Todo's first look gives its id to the Todo's chat.",
+        "  conversationId: string",
+        "  /* the user's pick */ reason?: string",
+        "}): Promise<void> {",
+        "  const ctx = { log: logger }",
+        "  return",
+        "}",
+      ],
+      language,
+    );
+    assert.match(lines[3], /<span class="hljs-comment">\/\/ The look&#x27;s id\.[^<]*<\/span><\/span>$/);
+    assert.match(lines[5], /<span class="hljs-comment">\/\* the user&#x27;s pick \*\/<\/span> reason/);
+    assert.match(lines[7], /^ {2}<span class="hljs-keyword">const<\/span>/);
+    assert.match(lines[8], /^ {2}<span class="hljs-keyword">return<\/span>$/);
+    assert.ok(lines.every((line) => !line.includes("hljs-string")));
+  }
+});
+
+test("a regular expression in a template's ${} keeps its quote out of the code after it", () => {
+  const lines = highlightLines(
+    [
+      "const cell = (value: string) => `\"${value.replace(/\"/g, '\"\"')}\"`",
+      "const label = `${total / count} of ${limit / 2}`",
+      "export const next = 1",
+    ],
+    "typescript",
+  );
+  assert.match(lines[0], /<span class="hljs-regexp">\/&quot;\/g<\/span>/);
+  assert.match(lines[0], /<span class="hljs-string">&#x27;&quot;&quot;&#x27;<\/span>\)\}<\/span>&quot;`<\/span>$/);
+  assert.ok(!lines[1].includes("hljs-regexp"), lines[1]);
+  assert.match(lines[2], /^<span class="hljs-keyword">export<\/span>/);
+});
+
 test("code lines that start with an asterisk are not treated as a comment", () => {
   const lines = highlightLines(["  * rate", "  return total;"], "typescript");
   assert.ok(!lines.some((line) => line.includes("hljs-comment")));

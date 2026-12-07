@@ -110,6 +110,11 @@ function codeMask(source: string, jsx: boolean) {
         const end = source.indexOf(c, i + 1);
         if (end < 0) return false;
         i = end;
+      } else if (c === "/" && (source[i + 1] === "/" || source[i + 1] === "*")) {
+        // A comment between props, where an apostrophe would read as a quoted prop.
+        const end = source[i + 1] === "/" ? source.indexOf("\n", i) : source.indexOf("*/", i + 2) + 1;
+        if (end <= 0) return false;
+        i = end;
       } else if (c === "<") {
         // Type arguments, as in `<Select<Item> value={item} />`.
         for (let depth = 0; i < source.length; i++) {

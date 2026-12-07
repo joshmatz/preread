@@ -51,6 +51,21 @@ test("JSX text is prose, so its apostrophes, slashes and URLs don't hide the exp
   ]);
 });
 
+test("a comment between JSX props keeps its apostrophe from reading as a quoted prop", () => {
+  assert.deepEqual(names([
+    "const field = (",
+    "  <Select",
+    "    // Contacts from the last search stay until this search's arrive.",
+    "    isOptionDisabled={(item) => 'id' in item}",
+    "    /* the user's pick */ value={picked}",
+    "  />",
+    ");",
+    "finish();",
+  ].join("\n")), [
+    "field", "Select", "isOptionDisabled", "item", "item", "value", "picked", "finish()",
+  ]);
+});
+
 test("type parameters aren't JSX, and plain .ts has no JSX at all", () => {
   assert.deepEqual(names("const pick = <T,>(items: T[]) => items[0];\nconst id = <T extends object>(x: T) => x;\nconst fn: <T>(x: T) => T = id;\n<Tip>{fn}</Tip>;"), [
     "pick", "T", "items", "T", "items",
