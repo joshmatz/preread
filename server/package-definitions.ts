@@ -13,7 +13,6 @@ export type RepoFiles = {
   texts: Map<string, string>; packagesFrom: Set<string>; resolve: (from: string, spec: string) => string | undefined;
 };
 
-// Lines split on \n alone, as Git and the browser count them; TypeScript also breaks at \r, U+2028 and U+2029.
 // Lines split on \n alone, as Git and the browser count them. Each file's line starts are found once: listing a
 // name's uses asks for the line of every mention.
 const lineStarts = new WeakMap<ts.SourceFile, number[]>();
@@ -156,6 +155,71 @@ export const identifierAt = (file: ts.SourceFile, pos: number, name: string): ts
 export function declarationAt(node: ts.Node, file: ts.SourceFile) {
   const at = (ts.getNameOfDeclaration(node as ts.Declaration) ?? node).getStart(file);
   return { at, line: lineOf(file, at) };
+}
+
+// What a name after a dot is read from: `tasks` in `tasks.create()`, or `config` in the type `config.Options`.
+export const dotted = (token: ts.Identifier) => {
+  const parent = token.parent;
+  return ts.isPropertyAccessExpression(parent) && parent.name === token ? parent.expression
+    : ts.isQualifiedName(parent) && parent.right === token ? parent.left : undefined;
+};
+
+// The module a `require("./format")` call names.
+export const requireSpec = (node?: ts.Node) => node && ts.isCallExpression(node) && ts.isIdentifier(node.expression)
+  && node.expression.text === "require" && node.arguments.length === 1 ? node.arguments[0] : undefined;
+
+export const isModuleExports = (node: ts.Node) => ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)
+  && node.expression.text === "module" && node.name.text === "exports";
+
+// The name `exports.format` or `module.exports.format` exports.
+export const exportsProperty = (node: ts.Node) => ts.isPropertyAccessExpression(node)
+  && (ts.isIdentifier(node.expression) && node.expression.text === "exports" || isModuleExports(node.expression)) ? node.name.text : undefined;
+
+const isAssignment = (node: ts.Node): node is ts.BinaryExpression =>
+  ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+// The value an assignment statement ends in: `format` in `exports = module.exports = format`.
+export function assignedValue(statement: ts.Statement) {
+  if (!ts.isExpressionStatement(statement) || !isAssignment(statement.expression)) return;
+  let value = statement.expression.right;
+  while (isAssignment(value)) value = value.right;
+  return value;
+}
+// Where `value` is assigned, through a chain such as `exports = module.exports = value`.
+export function assignedTo(value: ts.Node) {
+  const targets: ts.Expression[] = [];
+  for (let node = value; isAssignment(node.parent) && node.parent.right === node; node = node.parent) targets.push(node.parent.left);
+  return targets;
+}
+
+// The value a statement `module.exports = value` gives the whole module.
+export const moduleExports = (statement: ts.Statement) => {
+  const value = assignedValue(statement);
+  return value && assignedTo(value).some(isModuleExports) ? value : undefined;
+};
+
+// A file that assigns `module.exports` or `exports.name` is a CommonJS module.
+export const commonJs = /\bmodule\.exports\b|\bexports\.[\w$]+\s*=/;
+
+// What a `require` reads: `require("./format")` the module's `module.exports`, `require("./format").format` one export.
+export function requireValue(node?: ts.Node): { spec: ts.Expression; exported: string } | undefined {
+  const picked = node && ts.isPropertyAccessExpression(node) ? requireSpec(node.expression) : undefined;
+  if (picked) return { spec: picked, exported: (node as ts.PropertyAccessExpression).name.text };
+  const spec = requireSpec(node);
+  return spec && { spec, exported: "export=" };
+}
+
+// A name `require` binds: `const { format } = require("./format")` and `const format = require("./format").format`
+// read the export `format`, while `const format = require(…)` and `import format = require(…)` take the module's
+// `module.exports`.
+export function requireBinding(node: ts.Node): { spec: ts.Expression; exported: string } | undefined {
+  if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference))
+    return { spec: node.moduleReference.expression, exported: "export=" };
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) return requireValue(node.initializer);
+  const spec = ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent) && ts.isVariableDeclaration(node.parent.parent)
+    ? requireSpec(node.parent.parent.initializer) : undefined;
+  if (!spec) return;
+  const property = (node as ts.BindingElement).propertyName ?? (node as ts.BindingElement).name;
+  return ts.isIdentifier(property) || ts.isStringLiteral(property) ? { spec, exported: property.text } : undefined;
 }
 
 // A prop, an object literal's key or a destructured name stands for a property of the type around it.

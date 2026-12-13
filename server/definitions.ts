@@ -4,8 +4,9 @@ import type { Mode } from "../src/types.ts";
 import { reviewSource, sourceHash } from "./review-source.ts";
 import { usesOf } from "./references.ts";
 import {
-  declarationAt, identifierAt, installedAt, installedExport, isBareSpecifier, isPackagePath, linkedModule, propertyOwner, readInstalledFile,
-  scripts, symbolAt, typedAt, type PackageInfo, type RepoFiles,
+  assignedTo, assignedValue, commonJs, declarationAt, dotted, exportsProperty, identifierAt, installedAt, installedExport, isBareSpecifier,
+  isModuleExports, isPackagePath, linkedModule, propertyOwner, readInstalledFile, requireBinding, requireSpec, requireValue, scripts,
+  symbolAt, typedAt, type PackageInfo, type RepoFiles,
 } from "./package-definitions.ts";
 
 const notFound = (name: string) => new Error(`No definition found for “${name}”.`);
@@ -40,12 +41,33 @@ function importedFrom(checker: ts.TypeChecker, token: ts.Identifier) {
     : ts.isImportSpecifier(decl) ? decl.parent.parent.parent.moduleSpecifier
     : ts.isImportClause(decl) ? decl.parent.moduleSpecifier
     : ts.isNamespaceImport(decl) ? decl.parent.parent.moduleSpecifier
-    : ts.isImportEqualsDeclaration(decl) && ts.isExternalModuleReference(decl.moduleReference) ? decl.moduleReference.expression
-    : ts.isVariableDeclaration(decl) && decl.initializer && ts.isCallExpression(decl.initializer)
-      && ts.isIdentifier(decl.initializer.expression) && decl.initializer.expression.text === "require"
-      ? decl.initializer.arguments[0] : undefined;
+    : requireBinding(decl)?.spec;
   return spec && ts.isStringLiteral(spec) ? spec.text : undefined;
 }
+
+// What a CommonJS file assigns to the export `exported`: `exports.format = format`, `module.exports = { format }`,
+// or, for its default, `module.exports = format`. A file that hands over another module, `module.exports =
+// require("./other")`, gives that call for each name it doesn't assign itself.
+function commonJsExport(ast: ts.SourceFile, exported: string) {
+  let handedOver: ts.Expression | undefined;
+  for (const statement of ast.statements) {
+    const value = assignedValue(statement);
+    if (!value) continue;
+    const targets = assignedTo(value);
+    if (targets.some(isModuleExports)) {
+      if (exported === "default" || exported === "export=") return value;
+      if (requireSpec(value)) handedOver ??= value;
+      const property = ts.isObjectLiteralExpression(value) ? value.properties.find(p => p.name
+        && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && p.name.text === exported) : undefined;
+      if (property) return ts.isPropertyAssignment(property) ? property.initializer : property;
+    } else if (targets.some(left => exportsProperty(left) === exported)) return value;
+  }
+  return handedOver;
+}
+// `module.exports = value`, where the value is the whole module rather than one of its exports: `module.exports =
+// require("./other")` hands over each of the other module's exports, while `exports.tasks = require("./tasks")` exports
+// that module as one name.
+const wholeModule = (assigned: ts.Node) => assignedTo(assigned).some(isModuleExports);
 
 // The repository as the review shows it, each file read and compiled once, and what a name declares,
 // found by following imports the way the compiler would without types. Each file resolves imports with
@@ -131,6 +153,77 @@ export function repositoryNames({ files, read: readFile, readMany, root }: Revie
     return resolver;
   };
 
+  const importTarget = async (from: string, spec?: ts.Expression) =>
+    spec && ts.isStringLiteral(spec) ? (await resolverFor(from))(from, spec.text) : undefined;
+
+  // The repository module a declaration takes whole: `import * as tasks`, `import tasks = require(…)` or
+  // `const tasks = require(…)`, or a namespace that the imported module re-exports.
+  async function boundModule(p: string, decl: ts.Node, depth = 0): Promise<string | undefined> {
+    if (ts.isNamespaceImport(decl)) return importTarget(p, decl.parent.parent.moduleSpecifier);
+    const required = requireBinding(decl);
+    if (required?.exported === "export=") return importTarget(p, required.spec);
+    const [spec, exported] = required ? [required.spec, required.exported]
+      : ts.isImportSpecifier(decl) ? [decl.parent.parent.parent.moduleSpecifier, (decl.propertyName ?? decl.name).text]
+      : ts.isImportClause(decl) ? [decl.parent.moduleSpecifier, "default"] : [];
+    const target = await importTarget(p, spec);
+    return target && exported !== undefined ? namespaceExport(target, exported, depth + 1) : undefined;
+  }
+
+  // The module the export `exported` of `p` stands for when it's a namespace: `export * as tasks from …`,
+  // `import * as tasks from …` then `export { tasks }`, or CommonJS's `exports.tasks = require(…)`.
+  async function namespaceExport(p: string, exported: string, depth: number): Promise<string | undefined> {
+    if (depth > 8 || !scripts.test(p)) return;
+    const text = await read(p);
+    // Each way to export a namespace starts `export {`, `export *`, `export =` or `export default`, maybe with `type`, or
+    // is CommonJS.
+    if (!/\bexport\s*(?:type\b\s*)?(?:[*{=]|default\b)/.test(text) && !commonJs.test(text)) return;
+    const { ast, checker } = await compile(p);
+    const mod = checker.getSymbolAtLocation(ast);
+    const decl = mod && checker.getExportsOfModule(mod).find(s => s.name === exported)?.declarations?.[0];
+    if (decl && ts.isNamespaceExport(decl)) return importTarget(p, decl.parent.moduleSpecifier);
+    if (decl && ts.isExportSpecifier(decl) && decl.parent.parent.moduleSpecifier) {
+      const target = await importTarget(p, decl.parent.parent.moduleSpecifier);
+      return target && namespaceExport(target, (decl.propertyName ?? decl.name).text, depth + 1);
+    }
+    const assigned = decl ? undefined : commonJsExport(ast, exported);
+    const required = requireValue(assigned);
+    if (required) {
+      const target = await importTarget(p, required.spec);
+      return target && (required.exported !== "export=" ? namespaceExport(target, required.exported, depth + 1)
+        : wholeModule(assigned!) ? namespaceExport(target, exported, depth + 1) : target);
+    }
+    const local = decl && ts.isExportSpecifier(decl) ? checker.getExportSpecifierLocalTargetSymbol(decl)
+      : decl && ts.isExportAssignment(decl) && ts.isIdentifier(decl.expression) ? checker.getSymbolAtLocation(decl.expression)
+      : assigned && ts.isShorthandPropertyAssignment(assigned) ? checker.getShorthandAssignmentValueSymbol(assigned)
+      : assigned && ts.isIdentifier(assigned) ? checker.getSymbolAtLocation(assigned) : undefined;
+    const declaration = local?.declarations?.[0];
+    if (declaration) return boundModule(p, declaration, depth);
+    // A default import of a CommonJS file takes its `module.exports`, which holds the names it exports.
+    if (!mod && exported === "default" && commonJs.test(text) && (!assigned || ts.isObjectLiteralExpression(assigned))) return p;
+    if (decl || exported === "default") return;
+    for (const statement of ast.statements) {
+      if (!ts.isExportDeclaration(statement) || statement.exportClause) continue;
+      const target = await importTarget(p, statement.moduleSpecifier);
+      const found = target && await namespaceExport(target, exported, depth + 1);
+      if (found) return found;
+    }
+  }
+
+  // The repository module a dotted name is read from: `tasks` in `tasks.create()`, `lib.tasks` when `lib` re-exports
+  // `tasks`, or `require("./tasks")`.
+  async function moduleOf(p: string, node: ts.Node): Promise<string | undefined> {
+    if (ts.isPropertyAccessExpression(node) || ts.isQualifiedName(node)) {
+      const [object, member] = ts.isQualifiedName(node) ? [node.left, node.right] : [node.expression, node.name];
+      const outer = ts.isIdentifier(member) ? await moduleOf(p, object) : undefined;
+      return outer && namespaceExport(outer, member.text, 1);
+    }
+    const required = requireSpec(node);
+    if (required) return importTarget(p, required);
+    if (!ts.isIdentifier(node)) return;
+    const decl = (await compile(p)).checker.getSymbolAtLocation(node)?.declarations?.[0];
+    return decl && boundModule(p, decl);
+  }
+
   // What ⌘-click on `name` at `pos` in `file` finds by following imports alone.
   async function resolve(file: string, pos: number, name: string) {
     // Imports that leave the repository, tried in installed packages once the repository has no answer.
@@ -150,16 +243,29 @@ export function repositoryNames({ files, read: readFile, readMany, root }: Revie
         if (!ts.isStringLiteral(spec)) return;
         const target = modulePath(p, spec.text);
         if (target) return lookup(target, id);
-        if (isBareSpecifier(spec.text)) hops.push({ from: p, spec: spec.text, exported: id });
+        // An installed package taken whole, as `module.exports = require("plain")` hands it on, stays where it's required.
+        if (isBareSpecifier(spec.text) && id !== "export=") hops.push({ from: p, spec: spec.text, exported: id });
       };
       let symbol: ts.Symbol | undefined;
       if (exported !== undefined) {
         const mod = checker.getSymbolAtLocation(ast);
-        symbol = mod && checker.getExportsOfModule(mod).find(s => s.name === exported);
+        symbol = mod && (checker.getExportsOfModule(mod).find(s => s.name === exported)
+          ?? (exported === "default" || exported === "export=" ? mod.exports?.get(ts.InternalSymbolName.ExportEquals) : undefined));
+        const assigned = symbol ? undefined : commonJsExport(ast, exported);
+        const required = requireValue(assigned);
+        if (required) {
+          return follow(required.spec, required.exported !== "export=" ? required.exported : wholeModule(assigned!) ? exported : "export=");
+        }
+        if (assigned && ts.isShorthandPropertyAssignment(assigned)) symbol = checker.getShorthandAssignmentValueSymbol(assigned);
+        else if (assigned && ts.isIdentifier(assigned)) symbol = checker.getSymbolAtLocation(assigned);
+        // `module.exports = { format, pad }` holds names, as a namespace does, so a `require` of it stays where it is.
+        else if (assigned && ts.isObjectLiteralExpression(assigned) && wholeModule(assigned)) return;
+        else if (assigned) return { file: p, ...declarationAt(assigned, ast), code: text };
         if (!symbol) {
+          if (exported === "default" || exported === "export=") return;
           const matches = new Map<string, Location>();
           for (const stmt of ast.statements) {
-            if (!ts.isExportDeclaration(stmt) || stmt.exportClause || !stmt.moduleSpecifier || exported === "default") continue;
+            if (!ts.isExportDeclaration(stmt) || stmt.exportClause || !stmt.moduleSpecifier) continue;
             const found = await follow(stmt.moduleSpecifier, exported);
             if (found) matches.set(JSON.stringify([found.file, found.line]), found);
           }
@@ -170,10 +276,11 @@ export function repositoryNames({ files, read: readFile, readMany, root }: Revie
         if (!token) return;
         const spec = importedFrom(checker, token);
         if (spec && isBareSpecifier(spec) && !modulePath(p, spec)) origin = spec;
-        const left = ts.isPropertyAccessExpression(token.parent) && token.parent.name === token ? token.parent.expression
-          : ts.isQualifiedName(token.parent) && token.parent.right === token ? token.parent.left : undefined;
+        const left = dotted(token);
         const ns = left && checker.getSymbolAtLocation(left)?.declarations?.[0];
         if (ns && ts.isNamespaceImport(ns)) return follow(ns.parent.parent.moduleSpecifier, name);
+        const from = left && await moduleOf(p, left);
+        if (from) return lookup(from, name);
         symbol = symbolAt(checker, token);
       }
       let decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
@@ -193,6 +300,14 @@ export function repositoryNames({ files, read: readFile, readMany, root }: Revie
       const implementation = symbol?.declarations?.find(d => ts.isFunctionLike(d) && "body" in d && d.body);
       const target = implementation ?? decl;
       const found = { file: p, ...declarationAt(target, ast), code: text };
+      // A name `require` binds leads where an import would, installed packages included; a module that can't be
+      // followed leaves the line that requires it. So does a whole module that holds names, as `import * as` does, or an
+      // installed one, and clicking that name lists its uses.
+      const required = requireBinding(decl);
+      if (required && (required.exported !== "export=" || ts.isStringLiteral(required.spec) && modulePath(p, required.spec.text))) {
+        const tried = hops.length;
+        return await follow(required.spec, required.exported) ?? (hops.length > tried ? undefined : found);
+      }
       if (exported === undefined && clicked && ts.getNameOfDeclaration(target) === clicked && propertyOwner(clicked)) {
         declared = found;
         return;
@@ -233,7 +348,7 @@ export function repositoryNames({ files, read: readFile, readMany, root }: Revie
     return { texts, packagesFrom, resolve: (from, spec) => imports.get(from)?.(from, spec) };
   }
 
-  return { read, preload, compile, resolve, nearby };
+  return { read, preload, compile, resolve, nearby, importTarget, boundModule };
 }
 
 export async function functionDefinition(path: string, base: string, mode: Mode, side: string,

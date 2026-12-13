@@ -1,5 +1,6 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcessByStdio } from "node:child_process";
 import { once } from "node:events";
+import type { Readable, Writable } from "node:stream";
 import { promisify } from "node:util";
 import { constants } from "node:fs";
 import {
@@ -98,30 +99,104 @@ const catFile = async (cwd: string, batch: string, objects: string[]) => {
   if (code !== 0) throw new Error("Git could not read the files.");
   return Buffer.concat(chunks);
 };
-// Many blobs through two Git processes instead of two for each. A missing blob, or one over
-// `limit` bytes, comes back undefined.
-export async function gitBlobs(cwd: string, objects: string[], limit: number) {
-  const sizes = objects.length ? (await catFile(cwd, "--batch-check", objects)).toString("utf8").split("\n") : [];
-  const wanted = objects.filter((_, index) => {
-    const size = /^[0-9a-f]+ blob (\d+)$/.exec(sizes[index])?.[1];
-    return size !== undefined && Number(size) <= limit;
+// The regular files of `commit` that `accept` takes, up to `limit` bytes each, through one Git process.
+export async function treeBlobs(cwd: string, commit: string, accept: (path: string) => boolean, limit: number) {
+  const entries = (await git(cwd, ["ls-tree", "-r", "-l", "-z", commit])).split("\0").flatMap((entry) => {
+    const [, object, size, path] = /^100\d{3} blob ([0-9a-f]+) +(\d+)\t(.+)$/s.exec(entry) ?? [];
+    return path !== undefined && Number(size) <= limit && accept(path) ? [{ object, path }] : [];
   });
-  const output = wanted.length ? await catFile(cwd, "--batch", wanted) : Buffer.alloc(0);
+  const output = entries.length ? await catFile(cwd, "--batch", entries.map(({ object }) => object)) : Buffer.alloc(0);
   const blobs = new Map<string, Buffer>();
   let at = 0;
-  for (const object of wanted) {
+  for (const { path } of entries) {
     const header = output.indexOf(10, at);
     if (header === -1) break;
-    // A blob removed from the index since the size check comes back as one "missing" line with no contents.
-    const size = /^[0-9a-f]+ \w+ (\d+)$/.exec(output.toString("utf8", at, header))?.[1];
-    if (size === undefined) {
-      at = header + 1;
-      continue;
-    }
-    blobs.set(object, output.subarray(header + 1, header + 1 + Number(size)));
-    at = header + 1 + Number(size) + 1;
+    // A blob missing from a partial clone comes back as one "missing" line with no contents.
+    const size = /^[0-9a-f]+ blob (\d+)$/.exec(output.toString("latin1", at, header))?.[1];
+    at = header + 1;
+    if (size === undefined) continue;
+    blobs.set(path, output.subarray(at, at + Number(size)));
+    at += Number(size) + 1;
   }
-  return objects.map((object) => blobs.get(object));
+  return blobs;
+}
+// Following a name reads one file after another, and starting Git for each read costs more than the read.
+// One `cat-file --batch-command` answers the reads in turn and exits once they stop. A blob over `limit`
+// bytes comes back without its data, and a missing one as undefined.
+export function blobReader(cwd: string) {
+  type Batch = { child: ChildProcessByStdio<Writable, Readable, null>; chunks: Buffer[]; length: number; ended: boolean; wake?: () => void };
+  let batch: Batch | undefined;
+  let queue: Promise<unknown> = Promise.resolve();
+  let pending = 0;
+  let idle: NodeJS.Timeout | undefined;
+  const start = async () => {
+    // Without `timeout: 0`, `options` would kill it 20 s in, which a long search outlasts.
+    const child = spawn(await executable, [...flags, "cat-file", "--batch-command"], {
+      ...options(cwd), timeout: 0, stdio: ["pipe", "pipe", "ignore"],
+    });
+    const state: Batch = { child, chunks: [], length: 0, ended: false };
+    const end = () => {
+      state.ended = true;
+      state.wake?.();
+      if (batch === state) batch = undefined;
+    };
+    child.on("error", end).on("close", end);
+    child.stdin.on("error", () => {});
+    child.stdout.on("data", (chunk: Buffer) => {
+      state.chunks.push(chunk);
+      state.length += chunk.length;
+      state.wake?.();
+    });
+    return state;
+  };
+  // The next `size` bytes, or the next line.
+  const take = async (state: Batch, size?: number) => {
+    for (;;) {
+      for (let i = 0, offset = 0; size === undefined && i < state.chunks.length; offset += state.chunks[i++].length) {
+        const end = state.chunks[i].indexOf(10);
+        if (end !== -1) size = offset + end + 1;
+      }
+      if (size !== undefined && state.length >= size) {
+        const data = state.chunks.length === 1 ? state.chunks[0] : Buffer.concat(state.chunks);
+        state.chunks = data.length > size ? [data.subarray(size)] : [];
+        state.length -= size;
+        return data.subarray(0, size);
+      }
+      if (state.ended) throw new Error("Git could not read the file.");
+      await new Promise<void>((resolve) => (state.wake = resolve));
+      state.wake = undefined;
+    }
+  };
+  const read = async (object: string, limit: number) => {
+    // Each request is one line, so a name with a line break can't be asked for.
+    if (object.includes("\n")) return undefined;
+    const state = (batch ??= await start());
+    state.child.stdin.write(`info ${object}\n`);
+    const size = /^[0-9a-f]+ blob (\d+)\n$/.exec((await take(state)).toString("utf8"))?.[1];
+    if (size === undefined) return undefined;
+    if (Number(size) > limit) return { size: Number(size) };
+    state.child.stdin.write(`contents ${object}\n`);
+    const length = /^[0-9a-f]+ blob (\d+)\n$/.exec((await take(state)).toString("utf8"))?.[1];
+    if (length === undefined) return undefined;
+    const data = await take(state, Number(length) + 1);
+    return { size: Number(length), data: data.subarray(0, -1) };
+  };
+  return (object: string, limit: number) => {
+    clearTimeout(idle);
+    pending++;
+    const result = queue.then(() => read(object, limit));
+    queue = result.then(
+      () => {},
+      () => {},
+    ).then(() => {
+      // Forgotten at once: a read that came before Git exits would otherwise write to its closed input.
+      if (--pending === 0) idle = setTimeout(() => {
+        batch?.child.stdin.end();
+        batch = undefined;
+      }, 500);
+    });
+    return result;
+  };
 }
 // Diffing the working tree refreshes stat-dirty index entries and rewrites the index even
 // with --no-optional-locks, so those reads use a private copy of the index.

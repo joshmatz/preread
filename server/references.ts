@@ -2,7 +2,10 @@ import { posix } from "node:path";
 import ts from "typescript";
 import type { Reference } from "../src/references.ts";
 import type { RepositoryNames, ReviewSource } from "./definitions.ts";
-import { identifierAt, lineOf, scripts, typedAt } from "./package-definitions.ts";
+import {
+  assignedTo, assignedValue, commonJs, dotted, exportsProperty, identifierAt, isModuleExports, lineOf, moduleExports, requireBinding,
+  requireSpec, typedAt,
+} from "./package-definitions.ts";
 
 // A common name stops the search here, and the reader is told how far it got.
 const SEARCH_FILES = 400;
@@ -11,16 +14,23 @@ type Mention = { file: string; pos: number; name: string };
 
 // Where the name clicked at `clicked`, which `file` defines on `line`, is used: every name in this version of the
 // worktree whose ⌘-click lands on that line. Git finds the files that mention it, and each mention is followed the
-// way ⌘-click follows it. Imports and re-exports aren't uses, but one that renames the definition adds its new name
-// to the search.
+// way ⌘-click follows it. Imports and exports, CommonJS ones too, aren't uses, but one that renames the definition adds
+// its new name to the search.
 export async function usesOf(source: ReviewSource, names: RepositoryNames, file: string, line: number, clicked: number, name: string) {
   const { ast } = await names.compile(file);
   const declaration = identifierAt(ast, clicked, name)?.parent;
   if (!declaration) throw new Error(`No definition found for “${name}”.`);
-  const defaultExport = exportsDefault(ast, declaration, name);
+  let defaultExport = exportsDefault(ast, declaration, name);
   const isMember = member(declaration);
-  // A type parameter, or a name declared inside a function, can't be used from another file.
-  const local = ts.isTypeParameterDeclaration(declaration) || !isMember && !!ts.findAncestor(declaration.parent, ts.isFunctionLike);
+  // A name inside `declare global` or `declare module "…"` belongs to every file.
+  const modular = (ts.isExternalModule(ast) || commonJs.test(ast.text)) && !ts.findAncestor(declaration, node => ts.isModuleDeclaration(node)
+    && (ts.isStringLiteral(node.name) || !!(node.flags & ts.NodeFlags.GlobalAugmentation)));
+  // A type parameter, a name declared inside a function, or one its module doesn't export can't be used from
+  // another file.
+  const local = ts.isTypeParameterDeclaration(declaration) || !isMember
+    && (!!ts.findAncestor(declaration.parent, ts.isFunctionLike) || modular && !exported(ast, declaration, name));
+  // Another file can use a module's own name only where it imports or requires it.
+  const scoped = !isMember && !local && modular;
   const lands = (found?: { file: string; line: number }) => found?.file === file && found.line === line;
 
   const found = new Map<string, Reference>();
@@ -53,20 +63,25 @@ export async function usesOf(source: ReviewSource, names: RepositoryNames, file:
   const words = [name];
   const module = moduleName(file);
   if (defaultExport && module && module !== name) words.push(module);
-  // More files than a budget allows: the definition's own file first, then the files that also name its module,
-  // since only those can import it. `tasks.create()` is among the few files that mention `tasks`, not the many that
-  // say `create`.
-  let near: Set<string> | undefined;
+  // Only a file that names the definition's module, in an import path, can import it.
+  const naming = /^\w+$/.test(module) ? new RegExp(`\\b${module}\\b`) : { test: (text: string) => text.includes(module) };
+  const namesModule = (at: string) => names.read(at).then(text => naming.test(text), () => false);
+  // More files than a budget allows: the definition's own file first, then the files that also name its module.
+  // `tasks.create()` is among the few files that mention `tasks`, not the many that say `create`.
   const nearFirst = async (hits: string[]) => {
-    near ??= new Set(module ? await source.search(module) : []);
-    return hits.sort((a, b) => Number(b === file) - Number(a === file) || Number(near!.has(b)) - Number(near!.has(a)));
+    await names.preload(hits);
+    const near = new Set<string>();
+    for (const hit of hits) if (await namesModule(hit)) near.add(hit);
+    return hits.sort((a, b) => Number(b === file) - Number(a === file) || Number(near.has(b)) - Number(near.has(a)));
   };
   const mentioned = new Set<string>();
   const read = new Set<string>();
   const skipped = new Set<string>();
   const scanned = new Set<string>();
+  const scannedFiles = new Set<string>();
+  const defaultsRead = new Set<string>();
   for (let index = 0; index < words.length && index < 8; index++) {
-    const hits = local ? [file] : (await source.search(words[index])).filter(hit => scripts.test(hit));
+    const hits = local ? [file] : await source.search(words[index]);
     for (const hit of hits) mentioned.add(hit);
     const fresh = hits.filter(hit => !read.has(hit));
     const room = Math.max(0, SEARCH_FILES - read.size);
@@ -83,48 +98,121 @@ export async function usesOf(source: ReviewSource, names: RepositoryNames, file:
     scanned.add(key);
     const compiled = await names.compile(at).catch(() => undefined);
     if (!compiled) return;
+    scannedFiles.add(at);
     const { ast } = compiled;
-    const modules = wholeModules(ast);
-    for (const token of identifiers(ast, word)) {
+    const tokens = identifiers(ast, word);
+    const named = !scoped || at === file || tokens.some(importsAs);
+    let bound: ReturnType<typeof bindings> | undefined;
+    const namespaces = new Map<ts.Node, Promise<string | undefined>>();
+    // Whether an import of the name is a module, as a barrel's `export { tasks }` can make it.
+    const namespace = async (nodes: ts.Node[] = []) => {
+      for (const node of nodes) {
+        let found = namespaces.get(node);
+        if (!found) namespaces.set(node, found = names.boundModule(at, node).catch(() => undefined));
+        if (await found) return true;
+      }
+      return false;
+    };
+    for (const token of tokens) {
       const pos = token.getStart(ast);
       if (at === file && pos === clicked) continue;
       const parent = token.parent;
-      // `import { format as show }` puts the uses under `show` in this file; `export { format as show }`, everywhere.
-      if ((ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent)) && parent.propertyName === token) {
-        if (!ts.isIdentifier(parent.name) || !await leadsHere(at, parent.name)) continue;
-        if (ts.isImportSpecifier(parent)) await scan(at, parent.name.text);
-        // Searching for `default` would read every file that exports one; the files that import it are found below.
-        else if (parent.name.text !== "default" && !words.includes(parent.name.text)) words.push(parent.name.text);
+      // `import { format as show }`, `const { format: show } = require(…)` and `const show = require(…).format` put the
+      // uses under `show` in this file; `export { format as show }`, everywhere.
+      const renamed = (ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent) || ts.isBindingElement(parent) && requireBinding(parent))
+        && parent.propertyName === token ? parent.name
+        : ts.isPropertyAccessExpression(parent) && ts.isVariableDeclaration(parent.parent) && requireBinding(parent.parent) ? parent.parent.name
+        : undefined;
+      if (renamed) {
+        if (!ts.isIdentifier(renamed)) continue;
+        if (ts.isExportSpecifier(parent)) await passOn(at, renamed.text, renamed);
+        else if (await leadsHere(at, renamed)) await scan(at, renamed.text);
+        continue;
+      }
+      // `export default Card`, `module.exports = Card` and `exports.show = require("./format").format` pass the value on.
+      const exportedAs = ts.isExportAssignment(parent) ? "default"
+        : commonJsExported(ts.isPropertyAccessExpression(parent) && parent.name === token && requireSpec(parent.expression) ? parent : token);
+      if (exportedAs !== undefined) {
+        await passOn(at, exportedAs, token);
         continue;
       }
       if (plumbing(token) || declares(token)) continue;
-      // Without types, ⌘-click follows a name after a dot only out of `import * as` or a namespace, so
-      // `prisma.task.create()` can't reach a function. Types reach members through any dot, and a function
-      // through a module that `require` loads.
+      // Without types, ⌘-click follows a name after a dot only out of a module: `lib.format()` after `import * as lib`
+      // or `require`, or `tasks.create()` when a barrel re-exports `tasks`. So `prisma.task.create()` can't reach a
+      // function. Types reach members through any dot, and a function through a module that `require` loads.
       const left = dotted(token);
-      const throughModule = !!left && ts.isIdentifier(left) && modules.has(left.text);
-      if (left && !isMember && !throughModule) continue;
-      await settle({ file: at, pos, name: word }, isMember || throughModule);
+      let typed = isMember;
+      if (!isMember && left) {
+        const head = leftmost(left);
+        const { modules, imported } = bound ??= bindings(ast);
+        if (ts.isIdentifier(head) && modules.has(head.text)) typed = left === head;
+        else if (!requireSpec(head) && (!ts.isIdentifier(head) || !await namespace(imported.get(head.text)))) continue;
+      } else if (!isMember && !named) continue;
+      await settle({ file: at, pos, name: word }, typed);
     }
-    // A default export can be imported under any name.
-    if (!defaultExport || scanned.has(at + "\0")) return;
-    scanned.add(at + "\0");
+    if (defaultExport) await readDefaults(at);
+  }
+
+  // Only a file that names this module in a path, or passes on a default it imports, can hand on this default, as
+  // `export { default } from "./Card"` does.
+  async function passesOn(target?: string) {
+    return !!target && (target === file || await names.read(target).then(text => naming.test(text) || passesDefault.test(text), () => false));
+  }
+
+  // A default export can be imported under any name.
+  async function readDefaults(at: string) {
+    if (defaultsRead.has(at)) return;
+    defaultsRead.add(at);
+    const { ast } = await names.compile(at);
     for (const statement of ast.statements) {
+      // `module.exports = require("./Card")`, `exports.Tile = require("./Card")` and `module.exports = { Tile: require("./Card") }`.
+      for (const value of assignedValues(statement)) {
+        const spec = requireSpec(value);
+        const exportedAs = spec && commonJsExported(value);
+        if (spec && exportedAs !== undefined && await passesOn(await names.importTarget(at, spec))) await passOn(at, exportedAs);
+      }
       if (ts.isImportDeclaration(statement)) {
         const { name: local, namedBindings } = statement.importClause ?? {};
         // `import Tile from …` and `import { default as Tile } from …`.
-        const locals = [local, ...namedBindings && ts.isNamedImports(namedBindings)
-          ? namedBindings.elements.filter(element => element.propertyName?.text === "default").map(element => element.name) : []];
-        for (const alias of locals) if (alias && !words.includes(alias.text) && await leadsHere(at, alias)) await scan(at, alias.text);
+        const aliases = [local, ...namedBindings && ts.isNamedImports(namedBindings)
+          ? namedBindings.elements.filter(element => element.propertyName?.text === "default").map(element => element.name) : []]
+          .filter(alias => !!alias && !words.includes(alias.text)) as ts.Identifier[];
+        const target = aliases.length ? await names.importTarget(at, statement.moduleSpecifier) : undefined;
+        if (await passesOn(target)) for (const alias of aliases) if (target === file || await leadsHere(at, alias)) await scan(at, alias.text);
       }
       if (!ts.isExportDeclaration(statement) || !statement.exportClause || !ts.isNamedExports(statement.exportClause)) continue;
+      // `export { default as Panel }` and `export { default }`.
       for (const element of statement.exportClause.elements) {
-        if ((element.propertyName ?? element.name).text !== "default" || !ts.isIdentifier(element.name)) continue;
-        // `export { default as Panel }` is imported as Panel; `export { default }` under this file's module name.
-        const word = element.name.text === "default" ? moduleName(at) : element.name.text;
-        if (word && !words.includes(word) && await leadsHere(at, element.name)) words.push(word);
+        if ((element.propertyName ?? element.name).text === "default" && ts.isIdentifier(element.name)) await passOn(at, element.name.text, element.name);
       }
     }
+    // `const show = require("./format")`, `const show = require("./format").default` and `const { default: show } = require(…)`.
+    const { modules, imported } = bindings(ast);
+    for (const [alias, nodes] of [...modules, ...imported]) {
+      if (words.includes(alias)) continue;
+      for (const node of nodes) {
+        const required = requireBinding(node);
+        if (!required || required.exported !== "export=" && required.exported !== "default"
+          || !await passesOn(await names.importTarget(at, required.spec))) continue;
+        await scan(at, alias);
+        break;
+      }
+    }
+  }
+
+  // A file that exports the definition as `exported`, where ⌘-click on `token` leads here, adds that name to the
+  // search. Its default is imported under any name, so its module name is searched instead: searching for `default`
+  // would read every file that exports one.
+  async function passOn(at: string, exported: string, token?: ts.Identifier) {
+    const word = exported === "default" ? moduleName(at) : exported;
+    // A barrel's module name can already be searched for, as `Button/index.ts` making `Button` its default is.
+    const firstDefault = exported === "default" && !defaultExport;
+    if (!word || words.includes(word) && !firstDefault || token && !await leadsHere(at, token)) return;
+    if (!words.includes(word)) words.push(word);
+    if (!firstDefault) return;
+    defaultExport = true;
+    // Files read before now may import the default under another name.
+    for (const seen of [...scannedFiles]) await readDefaults(seen);
   }
 
   if (untyped.length) {
@@ -158,34 +246,79 @@ function identifiers(ast: ts.SourceFile, word: string) {
   return found;
 }
 
-const dotted = (token: ts.Identifier) => {
-  const parent = token.parent;
-  return ts.isPropertyAccessExpression(parent) && parent.name === token ? parent.expression
-    : ts.isQualifiedName(parent) && parent.right === token ? parent.left : undefined;
-};
+// The name a dotted chain starts from: `lib` in `lib.tasks.create`.
+const leftmost = (node: ts.Node): ts.Node => ts.isPropertyAccessExpression(node) ? leftmost(node.expression)
+  : ts.isQualifiedName(node) ? leftmost(node.left) : node;
 
-// Names that stand for a whole module: `import * as tasks`, `import tasks = require(…)`, `const tasks = require(…)`,
-// or a namespace the file declares.
-function wholeModules(ast: ts.SourceFile) {
-  const names = new Set<string>();
+// Names bound to a whole module, by `import * as lib`, `const lib = require(…)` or a namespace the file declares,
+// and names imported one at a time, which a barrel can still have made a module.
+function bindings(ast: ts.SourceFile) {
+  const modules = new Map<string, ts.Node[]>();
+  const imported = new Map<string, ts.Node[]>();
+  // Each function can bind the name again.
+  const add = (bound: Map<string, ts.Node[]>, name: string, node: ts.Node) => bound.set(name, [...bound.get(name) ?? [], node]);
+  const take = (node: ts.ImportEqualsDeclaration | ts.VariableDeclaration | ts.BindingElement) => {
+    const required = requireBinding(node);
+    if (required && ts.isIdentifier(node.name)) add(required.exported === "export=" ? modules : imported, node.name.text, node);
+  };
   for (const statement of ast.statements) {
-    const bindings = ts.isImportDeclaration(statement) ? statement.importClause?.namedBindings : undefined;
-    if (bindings && ts.isNamespaceImport(bindings)) names.add(bindings.name.text);
-    else if (ts.isModuleDeclaration(statement) && ts.isIdentifier(statement.name)) names.add(statement.name.text);
-    else if (ts.isImportEqualsDeclaration(statement) && ts.isExternalModuleReference(statement.moduleReference)) names.add(statement.name.text);
-    else if (ts.isVariableStatement(statement)) {
-      for (const { name, initializer } of statement.declarationList.declarations) {
-        if (ts.isIdentifier(name) && initializer && ts.isCallExpression(initializer) && ts.isIdentifier(initializer.expression)
-          && initializer.expression.text === "require") names.add(name.text);
-      }
-    }
+    if (ts.isImportDeclaration(statement) && statement.importClause) {
+      const { name, namedBindings } = statement.importClause;
+      if (name) add(imported, name.text, statement.importClause);
+      if (namedBindings && ts.isNamespaceImport(namedBindings)) add(modules, namedBindings.name.text, namedBindings);
+      else if (namedBindings) for (const element of namedBindings.elements) add(imported, element.name.text, element);
+    } else if (ts.isModuleDeclaration(statement) && ts.isIdentifier(statement.name)) add(modules, statement.name.text, statement);
+    else if (ts.isImportEqualsDeclaration(statement)) take(statement);
   }
-  return names;
+  // `require` can sit anywhere, even in a function.
+  const visit = (node: ts.Node): void => {
+    if (ts.isVariableDeclaration(node) || ts.isBindingElement(node)) take(node);
+    node.forEachChild(visit);
+  };
+  if (/\brequire\s*\(/.test(ast.text)) visit(ast);
+  return { modules, imported };
 }
+
+// The file binds the name from another module: `import { format }` or `const { format } = require(…)`.
+const importsAs = (token: ts.Identifier) => {
+  const parent = token.parent;
+  return (ts.isImportSpecifier(parent) || ts.isImportClause(parent) || ts.isImportEqualsDeclaration(parent)
+    || (ts.isBindingElement(parent) || ts.isVariableDeclaration(parent)) && !!requireBinding(parent)) && parent.name === token;
+};
 
 // Imports and exports only pass a name along.
 const plumbing = ({ parent }: ts.Identifier) => ts.isImportSpecifier(parent) || ts.isImportClause(parent)
-  || ts.isNamespaceImport(parent) || ts.isImportEqualsDeclaration(parent) || ts.isExportSpecifier(parent) || ts.isExportAssignment(parent);
+  || ts.isNamespaceImport(parent) || ts.isImportEqualsDeclaration(parent) || ts.isExportSpecifier(parent)
+  || ts.isBindingElement(parent) && !!requireBinding(parent);
+
+// The name a CommonJS file exports `value` under: `format` for `module.exports = { format }`, `show` for
+// `exports.show = format`, and `default` for `module.exports = format`.
+function commonJsExported(value: ts.Expression) {
+  const parent = value.parent;
+  const property = ts.isShorthandPropertyAssignment(parent) ? parent.name
+    : ts.isPropertyAssignment(parent) && parent.initializer === value && (ts.isIdentifier(parent.name) || ts.isStringLiteral(parent.name))
+      ? parent.name : undefined;
+  const targets = assignedTo(property ? parent.parent : value);
+  if (targets.some(isModuleExports)) return property ? property.text : "default";
+  return property ? undefined : targets.map(exportsProperty).find(name => name !== undefined);
+}
+
+// What a statement such as `exports.a = …` or `module.exports = { a: … }` assigns.
+function assignedValues(statement: ts.Statement): ts.Expression[] {
+  const value = assignedValue(statement);
+  return !value ? [] : ts.isObjectLiteralExpression(value) ? value.properties.flatMap(p => ts.isPropertyAssignment(p) ? [p.initializer] : []) : [value];
+}
+
+// Another module can import the name: it's declared with `export`, exported by an `export` statement, or in a file
+// that assigns CommonJS exports, which only running it can tell.
+function exported(ast: ts.SourceFile, declaration: ts.Node, name: string) {
+  if (!ts.isExternalModule(ast) || commonJs.test(ast.text)) return true;
+  if (ts.getCombinedModifierFlags(declaration as ts.Declaration) & ts.ModifierFlags.Export) return true;
+  return ast.statements.some(statement => ts.isExportAssignment(statement) && ts.isIdentifier(statement.expression)
+      && statement.expression.text === name
+    || ts.isExportDeclaration(statement) && !statement.moduleSpecifier && !!statement.exportClause
+      && ts.isNamedExports(statement.exportClause) && statement.exportClause.elements.some(e => (e.propertyName ?? e.name).text === name));
+}
 
 // Another declaration of the name, such as an overload or a method that implements it. A key, a prop, a method
 // written in an object or a destructured name fills or reads the property instead.
@@ -216,12 +349,18 @@ function callable(node: ts.Node) {
 
 function exportsDefault(ast: ts.SourceFile, declaration: ts.Node, name: string) {
   if (ts.canHaveModifiers(declaration) && ts.getModifiers(declaration)?.some(m => m.kind === ts.SyntaxKind.DefaultKeyword)) return true;
-  return ast.statements.some(statement => ts.isExportAssignment(statement) && !statement.isExportEquals
-      && ts.isIdentifier(statement.expression) && statement.expression.text === name
-    || ts.isExportDeclaration(statement) && !statement.moduleSpecifier && !!statement.exportClause
+  return ast.statements.some(statement => {
+    // `export = format` and `module.exports = format` hand over the whole module, which `require` and a default import take.
+    const value = ts.isExportAssignment(statement) ? statement.expression : moduleExports(statement);
+    if (value) return value === declaration || ts.isIdentifier(value) && value.text === name;
+    return ts.isExportDeclaration(statement) && !statement.moduleSpecifier && !!statement.exportClause
       && ts.isNamedExports(statement.exportClause)
-      && statement.exportClause.elements.some(e => e.name.text === "default" && (e.propertyName ?? e.name).text === name));
+      && statement.exportClause.elements.some(e => e.name.text === "default" && (e.propertyName ?? e.name).text === name);
+  });
 }
+
+// A file that hands on a default it imports: `export { default } from "./Card"` or `module.exports = require("./Card")`.
+const passesDefault = /\bexport\s*\{[^}]*\bdefault\b[^}]*\}\s*from\b|\bmodule\.exports\s*=\s*require\s*\(/;
 
 // What an import of the file names in its path: `Card` for components/Card.tsx, `button` for button/index.ts.
 // An index.ts at the root has none.

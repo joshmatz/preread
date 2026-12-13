@@ -195,6 +195,7 @@ test("a library call opens the installed package's source, even through a reposi
     ...packages,
     "barrel.ts": 'export { run } from "plain";\n',
     "call.ts": 'import { pick } from "typed";\nimport _ from "typed";\nimport { run } from "./barrel";\nimport { gone } from "missing-package";\npick("a");\n_.pick("b");\nrun();\ngone();\n',
+    "required.js": 'const { run } = require("plain");\nconst { run: go } = require("plain");\nrun();\ngo();\n',
   });
   const pick = await click("call.ts", 'pick("a")', "pick");
   assert.equal(pick.file, "node_modules/typed/common.d.ts");
@@ -206,6 +207,10 @@ test("a library call opens the installed package's source, even through a reposi
   assert.equal(run.file, "node_modules/plain/lib/index.js");
   assert.equal(run.line, 4);
   assert.deepEqual(run.package, { name: "plain", version: "0.1.0" });
+  for (const [context, name] of [["run();", "run"], ["go();", "go"]] as const) {
+    const required = await click("required.js", context, name);
+    assert.deepEqual([required.file, required.line], ["node_modules/plain/lib/index.js", 4], name);
+  }
   await assert.rejects(click("call.ts", "gone();", "gone"), /“gone” comes from missing-package, which isn't installed/);
 
   const version = (await comparison(path, "main", "working")).version;
@@ -369,9 +374,16 @@ test("a default export is found under each name it's imported or re-exported as"
     "pages/named.tsx": 'import { default as Tile } from "../components/Card";\nexport const named = <Tile title="Named" />;\n',
     "components/index.ts": 'export { default } from "./Card";\n',
     "pages/barrel.tsx": 'import Thing from "../components";\nexport const barrel = <Thing title="Barrel" />;\n',
+    "ui/index.ts": 'export { default } from "../components";\n',
+    "pages/ui.tsx": 'import Widget from "../ui";\nexport const ui = <Widget title="UI" />;\n',
+    "widgets/index.ts": 'import Card from "../components/Card";\nexport default Card;\n',
+    "pages/widget.tsx": 'import Gadget from "../widgets";\nexport const widget = <Gadget title="Widget" />;\n',
   });
   const card = await uses("components/Card.tsx", "function Card", "Card");
-  assert.deepEqual(card.lines, ["pages/barrel.tsx:2 Thing", "pages/home.tsx:2 Tile,Tile", "pages/named.tsx:2 Tile", "pages/use.tsx:2 Panel"]);
+  assert.deepEqual(card.lines, [
+    "pages/barrel.tsx:2 Thing", "pages/home.tsx:2 Tile,Tile", "pages/named.tsx:2 Tile", "pages/ui.tsx:2 Widget", "pages/use.tsx:2 Panel",
+    "pages/widget.tsx:2 Gadget",
+  ]);
   assert.equal(card.calls, false, "a component is used, not called");
 });
 
@@ -405,7 +417,7 @@ test("a property declared in a constructor, or filled by a method written in an 
   assert.deepEqual((await uses("handlers.ts", "load:", "load")).lines, ["use.ts:8 load"]);
 });
 
-test("a use on its definition's line says so, and a local is searched for only in its own file", async t => {
+test("a use on its definition's line says so, and a local or unexported name is searched for only in its own file", async t => {
   const { path, click, uses } = await worktree(t, {
     "math.ts": [
       "export const double = (x: number) => x * 2;",
@@ -416,14 +428,19 @@ test("a use on its definition's line says so, and a local is searched for only i
       "  for (const value of values) total += value;",
       "  return [total, extra];",
       "}",
+      "function half(x: number) { return x / 2; }",
+      "export const quarter = (x: number) => half(half(x));",
     ].join("\n") + "\n",
-    "other.ts": "export const total = 1;\nexport const T = total;\n",
+    "other.ts": "export const total = 1;\nexport const T = total;\nexport const half = 0.5;\n",
   });
   for (const [context, name] of [["x * 2", "x"], ["item.id", "item"], ["this.m()", "m"]] as const)
     await assert.rejects(click("math.ts", context, name), new RegExp(`“${name}” is defined on this line`));
   assert.deepEqual((await uses("math.ts", "(x: number)", "x")).lines, ["math.ts:1 x"]);
   assert.deepEqual((await uses("math.ts", "m() { return 1", "m")).lines, ["math.ts:3 m"]);
-  for (const [context, name, lines] of [["let total", "total", ["math.ts:6 total", "math.ts:7 total"]], ["sum<T>", "T", ["math.ts:4 T"]]] as const) {
+  for (const [context, name, lines] of [
+    ["let total", "total", ["math.ts:6 total", "math.ts:7 total"]], ["sum<T>", "T", ["math.ts:4 T"]],
+    ["function half", "half", ["math.ts:10 half,half"]],
+  ] as const) {
     const found = await uses("math.ts", context, name);
     assert.deepEqual([found.lines, found.mentioned], [lines, 1]);
   }
@@ -455,13 +472,170 @@ test("a function used through require, or re-exported as a default, is searched 
     "app/two.ts": "export default 2;\n",
     "index.ts": "export default function main() {}\n",
     "app/main.ts": 'import main from "..";\nmain();\nexport const pi = Math.PI;\n',
+    "lib/trim.ts": "export function trim(value: string) {\n  return value.trim();\n}\n",
+    "lib/neat.ts": 'export { trim as default } from "./trim";\n',
+    "app/neat.ts": 'import neat from "../lib/neat";\nneat("b");\n',
+    "lib/pad/pad.ts": "export function pad(value: string) {\n  return value;\n}\n",
+    "lib/pad/index.ts": 'export { pad as default } from "./pad";\n',
+    "app/fill.ts": 'import fill from "../lib/pad";\nfill("c");\n',
+    "lib/legacy.js": "function legacy(value) {\n  return value;\n}\nexports.default = legacy;\n",
+    "app/legacy.js": 'const old = require("../lib/legacy").default;\nold(1);\n',
+    "app/interop.ts": 'import dated from "../lib/legacy";\ndated(2);\n',
+    "app/picked.js": 'const { default: tidied } = require("../lib/clean");\ntidied("d");\n',
   });
   const format = await uses("lib/utils.js", "function format", "format");
-  assert.deepEqual(format.lines, ["lib/utils.js:4 format", "app/legacy.ts:2 format", "app/use.js:2 format"]);
+  assert.deepEqual(format.lines, ["app/legacy.ts:2 format", "app/use.js:2 format"]);
   const clean = await uses("lib/clean.ts", "function clean", "clean");
-  assert.deepEqual([clean.lines, clean.mentioned], [["app/clean.ts:2 tidy"], 2]);
+  assert.deepEqual([clean.lines, clean.mentioned], [["app/clean.ts:2 tidy", "app/picked.js:2 tidied"], 3]);
+  assert.deepEqual((await uses("lib/trim.ts", "function trim", "trim")).lines, ["app/neat.ts:2 neat"]);
+  assert.deepEqual((await uses("lib/pad/pad.ts", "function pad", "pad")).lines, ["app/fill.ts:2 fill"]);
+  assert.deepEqual((await uses("lib/legacy.js", "function legacy", "legacy")).lines, ["app/interop.ts:2 dated", "app/legacy.js:2 old"]);
   const main = await uses("index.ts", "function main", "main");
   assert.deepEqual([main.lines, main.mentioned], [["app/main.ts:2 main"], 2]);
+});
+
+test("a namespace a barrel re-exports, type-only too, leads to what it holds, however it's imported", async t => {
+  const { click, uses } = await worktree(t, {
+    "lib/tasks.ts": "export function create() {\n  return 1;\n}\nexport interface Task {\n  id: number;\n}\n",
+    "lib/types.ts": 'import type * as models from "./tasks";\nexport type { models };\n',
+    "app/typed.ts": 'import type { models } from "../lib/types";\nexport let task: models.Task;\n',
+    "lib/index.ts": 'import * as tasks from "./tasks";\nexport { tasks };\nexport * as jobs from "./tasks";\n',
+    "lib/outer.ts": 'export { tasks } from "./index";\n',
+    "app/named.ts": 'import { tasks } from "../lib";\ntasks.create();\n',
+    "app/star.ts": 'import { jobs } from "../lib";\njobs.create();\n',
+    "app/chain.ts": 'import { tasks } from "../lib/outer";\ntasks.create();\n',
+    "app/nested.ts": 'import * as lib from "../lib";\nlib.tasks.create();\n',
+    "app/object.ts": "const tasks = { create() { return 2; } };\ntasks.create();\n",
+  });
+  for (const file of ["app/named.ts", "app/star.ts", "app/chain.ts", "app/nested.ts"]) {
+    const found = await click(file, "create()", "create");
+    assert.deepEqual([found.file, found.line], ["lib/tasks.ts", 1], file);
+  }
+  assert.deepEqual((await uses("lib/tasks.ts", "function create", "create")).lines,
+    ["app/chain.ts:2 create", "app/named.ts:2 create", "app/nested.ts:2 create", "app/star.ts:2 create"]);
+  const task = await click("app/typed.ts", "models.Task", "Task");
+  assert.deepEqual([task.file, task.line], ["lib/tasks.ts", 4]);
+  assert.deepEqual((await uses("lib/tasks.ts", "interface Task", "Task")).lines, ["app/typed.ts:2 Task"]);
+});
+
+test("a CommonJS barrel leads to the functions of the modules it exports, however it's required or imported", async t => {
+  const { click, uses } = await worktree(t, {
+    "lib/tasks.js": "function create() {\n  return 1;\n}\nexports.create = create;\n",
+    "lib/index.js": 'exports.tasks = require("./tasks");\n',
+    "lib/object.js": 'const tasks = require("./tasks");\nmodule.exports = { tasks };\n',
+    "lib/hand.js": 'module.exports = require("./index");\nmodule.exports.extra = function extra() {\n  return 3;\n};\n',
+    "app/extra.js": 'const { extra, tasks } = require("../lib/hand");\nextra();\ntasks.create();\n',
+    "app/whole.js": 'const lib = require("../lib");\nlib.tasks.create();\n',
+    "app/destructured.js": 'const { tasks } = require("../lib/object");\ntasks.create();\n',
+    "app/hand.js": 'const tasks = require("../lib/hand").tasks;\ntasks.create();\n',
+    "app/default.ts": 'import tasks from "../lib/tasks";\ntasks.create();\n',
+    "lib/other.js": "exports.tasks = { create() { return 2; } };\n",
+    "app/two.js": 'function a() {\n  const { tasks } = require("../lib");\n  return tasks.create();\n}\nfunction b() {\n  const { tasks } = require("../lib/other");\n  return tasks;\n}\nmodule.exports = { a, b };\n',
+  });
+  for (const file of ["app/default.ts", "app/destructured.js", "app/extra.js", "app/hand.js", "app/two.js", "app/whole.js"]) {
+    const found = await click(file, "create()", "create");
+    assert.deepEqual([found.file, found.line], ["lib/tasks.js", 1], file);
+  }
+  assert.deepEqual((await uses("lib/tasks.js", "function create", "create")).lines, [
+    "app/default.ts:2 create", "app/destructured.js:2 create", "app/extra.js:3 create", "app/hand.js:2 create", "app/two.js:3 create",
+    "app/whole.js:2 create",
+  ]);
+  const extra = await click("app/extra.js", "extra();", "extra");
+  assert.deepEqual([extra.file, extra.line], ["lib/hand.js", 2], "a name the barrel adds to the module it hands over");
+});
+
+test("a name destructured from require, or picked from it, leads to the function, renamed or inside a function", async t => {
+  const { click, uses } = await worktree(t, {
+    "lib/format.js": "function format(value) {\n  return String(value);\n}\nfunction pad(value) {\n  return value;\n}\nmodule.exports = { \"format\": format, pad };\n",
+    "app/use.js": 'const { format } = require("../lib/format");\nformat(1);\n',
+    "app/rename.js": 'const { format: show } = require("../lib/format");\nshow(2);\n',
+    "app/lazy.js": 'function later() {\n  const { format } = require("../lib/format");\n  return format(3);\n}\nmodule.exports = later;\n',
+    "app/whole.js": 'const lib = require("../lib/format");\nlib.pad(4);\n',
+    "app/picked.js": 'const print = require("../lib/format").format;\nprint(5);\n',
+    "lib/index.js": 'exports.format = require("./format").format;\n',
+    "app/through.js": 'const { format } = require("../lib");\nformat(6);\n',
+    "app/inline.js": 'require("../lib/format").format(7);\n',
+  });
+  for (const [file, context, name, line] of [
+    ["app/use.js", "format(1)", "format", 1], ["app/rename.js", "show(2)", "show", 1],
+    ["app/lazy.js", "format(3)", "format", 1], ["app/whole.js", "pad(4)", "pad", 4], ["app/picked.js", "print(5)", "print", 1],
+    ["app/through.js", "format(6)", "format", 1], ["app/inline.js", "format(7)", "format", 1],
+  ] as const) {
+    const found = await click(file, context, name);
+    assert.deepEqual([found.file, found.line], ["lib/format.js", line], file);
+  }
+  assert.deepEqual((await uses("lib/format.js", "function format", "format")).lines, [
+    "app/inline.js:1 format", "app/lazy.js:3 format", "app/picked.js:2 print", "app/rename.js:2 show",
+    "app/through.js:2 format", "app/use.js:2 format",
+  ]);
+});
+
+test("a CommonJS export is found under its exported name, and as the whole module", async t => {
+  const { click, uses } = await worktree(t, {
+    "lib/pad.js": "function pad(value) {\n  return value;\n}\nmodule.exports = pad;\n",
+    "lib/format.js": "function format(value) {\n  return String(value);\n}\nmodule.exports = { format };\n",
+    "lib/tools.js": 'const { format } = require("./format");\nexports.show = format;\n',
+    "app/whole.js": 'const fill = require("../lib/pad");\nfill(1);\n',
+    "app/typed.ts": 'import widen = require("../lib/pad");\nwiden(2);\n',
+    "app/show.js": 'const { show } = require("../lib/tools");\nshow(3);\n',
+    "app/other.js": "function show(value) {\n  return value;\n}\nshow(4);\n",
+    "lib/index.js": 'exports.extend = require("./pad");\n',
+    "app/through.js": 'const { extend } = require("../lib");\nextend(5);\n',
+    "lib/object.js": 'module.exports = { lengthen: require("./pad") };\n',
+    "app/object.js": 'const { lengthen } = require("../lib/object");\nlengthen(8);\n',
+    "lib/hand.js": 'module.exports = require("./pad");\n',
+    "lib/again.js": 'const pad = require("./pad");\nmodule.exports = pad;\n',
+    "app/hand.js": 'const grow = require("../lib/hand");\ngrow(6);\n',
+    "app/again.ts": 'import stretch from "../lib/again";\nstretch(7);\n',
+    "lib/mixed.js": 'import path from "path";\nfunction handler() {\n  return path;\n}\nmodule.exports = { handler };\n',
+    "app/route.js": 'const { handler } = require("../lib/mixed");\nhandler();\n',
+    "lib/app.js": "function createApp() {\n  return 1;\n}\nexports = module.exports = createApp;\nexports.version = 1;\n",
+    "lib/server.js": "function serve() {\n  return 2;\n}\nmodule.exports = exports = serve;\n",
+    "app/start.js": 'const app = require("../lib/app");\nconst serve = require("../lib/server");\napp();\nserve();\n',
+    "app/start.ts": 'import make from "../lib/app";\nmake();\n',
+  });
+  for (const [file, context, name, target] of [
+    ["app/whole.js", "fill(1)", "fill", "lib/pad.js"], ["app/typed.ts", "widen(2)", "widen", "lib/pad.js"],
+    ["app/show.js", "show(3)", "show", "lib/format.js"], ["app/through.js", "extend(5)", "extend", "lib/pad.js"],
+    ["app/hand.js", "grow(6)", "grow", "lib/pad.js"], ["app/again.ts", "stretch(7)", "stretch", "lib/pad.js"],
+    ["app/object.js", "lengthen(8)", "lengthen", "lib/pad.js"], ["app/start.js", "app();", "app", "lib/app.js"],
+    ["app/start.js", "serve();", "serve", "lib/server.js"], ["app/start.ts", "make();", "make", "lib/app.js"],
+  ] as const) {
+    const found = await click(file, context, name);
+    assert.deepEqual([found.file, found.line], [target, 1], file);
+  }
+  assert.deepEqual((await uses("lib/pad.js", "function pad", "pad")).lines, [
+    "app/again.ts:2 stretch", "app/hand.js:2 grow", "app/object.js:2 lengthen", "app/through.js:2 extend",
+    "app/typed.ts:2 widen", "app/whole.js:2 fill",
+  ]);
+  assert.deepEqual((await uses("lib/format.js", "function format", "format")).lines, ["app/show.js:2 show"]);
+  assert.deepEqual((await uses("lib/mixed.js", "function handler", "handler")).lines, ["app/route.js:2 handler"]);
+  assert.deepEqual((await uses("lib/app.js", "function createApp", "createApp")).lines, ["app/start.js:3 app", "app/start.ts:2 make"]);
+  assert.deepEqual((await uses("lib/server.js", "function serve", "serve")).lines, ["app/start.js:4 serve"]);
+});
+
+test("a module required whole that holds names, or is installed, stays on its require line and lists its uses there", async t => {
+  const { click, uses } = await worktree(t, {
+    ...packages,
+    "lib/format.js": "function format(value) {\n  return String(value);\n}\nmodule.exports = { format };\n",
+    "app/whole.js": 'const lib = require("../lib/format");\nlib.format(1);\n',
+    "app/typed.ts": 'import lib = require("../lib/format");\nlib.format(2);\n',
+    "app/plain.js": 'const plain = require("plain");\nplain.run();\n',
+    "lib/hand.js": 'module.exports = require("plain");\n',
+    "app/hand.js": 'const plain = require("../lib/hand");\nplain.run();\n',
+  });
+  for (const [file, context, name] of [
+    ["app/whole.js", "lib.format", "lib"], ["app/typed.ts", "lib.format", "lib"], ["app/plain.js", "plain.run", "plain"],
+    ["app/hand.js", "plain.run", "plain"],
+  ] as const) {
+    const found = await click(file, context, name);
+    assert.deepEqual([found.file, found.line], [file, 1], file);
+    assert.deepEqual((await uses(file, `${name} = require`, name)).lines, [`${file}:2 ${name}`], file);
+  }
+  for (const file of ["app/plain.js", "app/hand.js"]) {
+    const run = await click(file, "plain.run", "run");
+    assert.deepEqual([run.file, run.line], ["node_modules/plain/lib/index.js", 4], file);
+  }
 });
 
 test("mentions only types can place are checked first where the definition's module is named", async t => {
@@ -503,6 +677,10 @@ test("each side of the comparison lists the uses in its own version", async t =>
   };
   assert.deepEqual(await lines("old"), ["a.ts:2"]);
   assert.deepEqual(await lines("new"), ["b.ts:2"]);
+  git("add", "b.ts");
+  const staged = await functionDefinition(path, "main", "staged", "new", "lib.ts", 1, 16, "greet", (await comparison(path, "main", "staged")).version);
+  assert.ok("references" in staged);
+  assert.deepEqual(staged.references.map(({ file, line }) => `${file}:${line}`), ["a.ts:2", "b.ts:2"], "the index keeps a.ts as committed");
 });
 
 test("a file's uses show the lines around them, as blocks that share touching lines and drop the indent they share", () => {
