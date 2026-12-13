@@ -177,8 +177,10 @@ export const exportsProperty = (node: ts.Node) => ts.isPropertyAccessExpression(
 
 const isAssignment = (node: ts.Node): node is ts.BinaryExpression =>
   ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken;
-// The value an assignment statement ends in: `format` in `exports = module.exports = format`.
+// The value an assignment statement ends in: `format` in `exports = module.exports = format`, or in TypeScript's
+// `export = format`.
 export function assignedValue(statement: ts.Statement) {
+  if (ts.isExportAssignment(statement)) return statement.isExportEquals ? statement.expression : undefined;
   if (!ts.isExpressionStatement(statement) || !isAssignment(statement.expression)) return;
   let value = statement.expression.right;
   while (isAssignment(value)) value = value.right;
@@ -191,10 +193,14 @@ export function assignedTo(value: ts.Node) {
   return targets;
 }
 
-// The value a statement `module.exports = value` gives the whole module.
+// `value` is the whole module rather than one of its exports: `module.exports = value`, or TypeScript's `export = value`,
+// which compiles to it.
+export const exportsWhole = (value: ts.Node) =>
+  ts.isExportAssignment(value.parent) && !!value.parent.isExportEquals || assignedTo(value).some(isModuleExports);
+
 export const moduleExports = (statement: ts.Statement) => {
   const value = assignedValue(statement);
-  return value && assignedTo(value).some(isModuleExports) ? value : undefined;
+  return value && exportsWhole(value) ? value : undefined;
 };
 
 // A file that assigns `module.exports` or `exports.name` is a CommonJS module.

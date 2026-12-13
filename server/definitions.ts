@@ -4,8 +4,8 @@ import type { Mode } from "../src/types.ts";
 import { reviewSource, sourceHash } from "./review-source.ts";
 import { usesOf } from "./references.ts";
 import {
-  assignedTo, assignedValue, commonJs, declarationAt, dotted, exportsProperty, identifierAt, installedAt, installedExport, isBareSpecifier,
-  isModuleExports, isPackagePath, linkedModule, propertyOwner, readInstalledFile, requireBinding, requireSpec, requireValue, scripts,
+  assignedTo, assignedValue, commonJs, declarationAt, dotted, exportsProperty, exportsWhole, identifierAt, installedAt, installedExport,
+  isBareSpecifier, isPackagePath, linkedModule, propertyOwner, readInstalledFile, requireBinding, requireSpec, requireValue, scripts,
   symbolAt, typedAt, type PackageInfo, type RepoFiles,
 } from "./package-definitions.ts";
 
@@ -46,28 +46,23 @@ function importedFrom(checker: ts.TypeChecker, token: ts.Identifier) {
 }
 
 // What a CommonJS file assigns to the export `exported`: `exports.format = format`, `module.exports = { format }`,
-// or, for its default, `module.exports = format`. A file that hands over another module, `module.exports =
-// require("./other")`, gives that call for each name it doesn't assign itself.
+// or, for its default, `module.exports = format`; TypeScript's `export =` too. A file that hands over another module,
+// `module.exports = require("./other")`, gives that call for each name it doesn't assign itself.
 function commonJsExport(ast: ts.SourceFile, exported: string) {
   let handedOver: ts.Expression | undefined;
   for (const statement of ast.statements) {
     const value = assignedValue(statement);
     if (!value) continue;
-    const targets = assignedTo(value);
-    if (targets.some(isModuleExports)) {
+    if (exportsWhole(value)) {
       if (exported === "default" || exported === "export=") return value;
       if (requireSpec(value)) handedOver ??= value;
       const property = ts.isObjectLiteralExpression(value) ? value.properties.find(p => p.name
         && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && p.name.text === exported) : undefined;
       if (property) return ts.isPropertyAssignment(property) ? property.initializer : property;
-    } else if (targets.some(left => exportsProperty(left) === exported)) return value;
+    } else if (assignedTo(value).some(left => exportsProperty(left) === exported)) return value;
   }
   return handedOver;
 }
-// `module.exports = value`, where the value is the whole module rather than one of its exports: `module.exports =
-// require("./other")` hands over each of the other module's exports, while `exports.tasks = require("./tasks")` exports
-// that module as one name.
-const wholeModule = (assigned: ts.Node) => assignedTo(assigned).some(isModuleExports);
 
 // The repository as the review shows it, each file read and compiled once, and what a name declares,
 // found by following imports the way the compiler would without types. Each file resolves imports with
@@ -190,7 +185,7 @@ export function repositoryNames({ files, read: readFile, readMany, root }: Revie
     if (required) {
       const target = await importTarget(p, required.spec);
       return target && (required.exported !== "export=" ? namespaceExport(target, required.exported, depth + 1)
-        : wholeModule(assigned!) ? namespaceExport(target, exported, depth + 1) : target);
+        : exportsWhole(assigned!) ? namespaceExport(target, exported, depth + 1) : target);
     }
     const local = decl && ts.isExportSpecifier(decl) ? checker.getExportSpecifierLocalTargetSymbol(decl)
       : decl && ts.isExportAssignment(decl) && ts.isIdentifier(decl.expression) ? checker.getSymbolAtLocation(decl.expression)
@@ -199,7 +194,8 @@ export function repositoryNames({ files, read: readFile, readMany, root }: Revie
     const declaration = local?.declarations?.[0];
     if (declaration) return boundModule(p, declaration, depth);
     // A default import of a CommonJS file takes its `module.exports`, which holds the names it exports.
-    if (!mod && exported === "default" && commonJs.test(text) && (!assigned || ts.isObjectLiteralExpression(assigned))) return p;
+    if (exported === "default"
+      && (assigned ? ts.isObjectLiteralExpression(assigned) && (!mod || exportsWhole(assigned)) : !mod && commonJs.test(text))) return p;
     if (decl || exported === "default") return;
     for (const statement of ast.statements) {
       if (!ts.isExportDeclaration(statement) || statement.exportClause) continue;
@@ -249,17 +245,16 @@ export function repositoryNames({ files, read: readFile, readMany, root }: Revie
       let symbol: ts.Symbol | undefined;
       if (exported !== undefined) {
         const mod = checker.getSymbolAtLocation(ast);
-        symbol = mod && (checker.getExportsOfModule(mod).find(s => s.name === exported)
-          ?? (exported === "default" || exported === "export=" ? mod.exports?.get(ts.InternalSymbolName.ExportEquals) : undefined));
+        symbol = mod && checker.getExportsOfModule(mod).find(s => s.name === exported);
         const assigned = symbol ? undefined : commonJsExport(ast, exported);
         const required = requireValue(assigned);
         if (required) {
-          return follow(required.spec, required.exported !== "export=" ? required.exported : wholeModule(assigned!) ? exported : "export=");
+          return follow(required.spec, required.exported !== "export=" ? required.exported : exportsWhole(assigned!) ? exported : "export=");
         }
         if (assigned && ts.isShorthandPropertyAssignment(assigned)) symbol = checker.getShorthandAssignmentValueSymbol(assigned);
         else if (assigned && ts.isIdentifier(assigned)) symbol = checker.getSymbolAtLocation(assigned);
         // `module.exports = { format, pad }` holds names, as a namespace does, so a `require` of it stays where it is.
-        else if (assigned && ts.isObjectLiteralExpression(assigned) && wholeModule(assigned)) return;
+        else if (assigned && ts.isObjectLiteralExpression(assigned) && exportsWhole(assigned)) return;
         else if (assigned) return { file: p, ...declarationAt(assigned, ast), code: text };
         if (!symbol) {
           if (exported === "default" || exported === "export=") return;

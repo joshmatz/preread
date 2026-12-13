@@ -589,6 +589,7 @@ test("a CommonJS export is found under its exported name, and as the whole modul
     "app/again.ts": 'import stretch from "../lib/again";\nstretch(7);\n',
     "lib/mixed.js": 'import path from "path";\nfunction handler() {\n  return path;\n}\nmodule.exports = { handler };\n',
     "app/route.js": 'const { handler } = require("../lib/mixed");\nhandler();\n',
+    "app/mixed.ts": 'import mixed from "../lib/mixed";\nmixed.handler();\n',
     "lib/app.js": "function createApp() {\n  return 1;\n}\nexports = module.exports = createApp;\nexports.version = 1;\n",
     "lib/server.js": "function serve() {\n  return 2;\n}\nmodule.exports = exports = serve;\n",
     "app/start.js": 'const app = require("../lib/app");\nconst serve = require("../lib/server");\napp();\nserve();\n',
@@ -609,7 +610,7 @@ test("a CommonJS export is found under its exported name, and as the whole modul
     "app/typed.ts:2 widen", "app/whole.js:2 fill",
   ]);
   assert.deepEqual((await uses("lib/format.js", "function format", "format")).lines, ["app/show.js:2 show"]);
-  assert.deepEqual((await uses("lib/mixed.js", "function handler", "handler")).lines, ["app/route.js:2 handler"]);
+  assert.deepEqual((await uses("lib/mixed.js", "function handler", "handler")).lines, ["app/mixed.ts:2 handler", "app/route.js:2 handler"]);
   assert.deepEqual((await uses("lib/app.js", "function createApp", "createApp")).lines, ["app/start.js:3 app", "app/start.ts:2 make"]);
   assert.deepEqual((await uses("lib/server.js", "function serve", "serve")).lines, ["app/start.js:4 serve"]);
 });
@@ -636,6 +637,27 @@ test("a module required whole that holds names, or is installed, stays on its re
     const run = await click(file, "plain.run", "run");
     assert.deepEqual([run.file, run.line], ["node_modules/plain/lib/index.js", 4], file);
   }
+});
+
+test("TypeScript's export = leads where module.exports does", async t => {
+  const { click, uses } = await worktree(t, {
+    "lib/tasks.ts": "function create() {\n  return 1;\n}\nfunction remove() {\n  return 2;\n}\nexport = { create, drop: remove };\n",
+    "app/ns.ts": 'import tasks = require("../lib/tasks");\ntasks.create();\ntasks.drop();\n',
+    "app/default.ts": 'import tasks from "../lib/tasks";\ntasks.create();\n',
+    "app/named.ts": 'import { create, drop } from "../lib/tasks";\ncreate();\ndrop();\n',
+    "app/use.js": 'const { create } = require("../lib/tasks");\ncreate();\n',
+  });
+  for (const [file, context, name, line] of [
+    ["app/ns.ts", "tasks.create", "create", 1], ["app/ns.ts", "tasks.drop", "drop", 4], ["app/default.ts", "tasks.create", "create", 1],
+    ["app/named.ts", "create();", "create", 1], ["app/named.ts", "drop();", "drop", 4], ["app/use.js", "create();", "create", 1],
+  ] as const) {
+    const found = await click(file, context, name);
+    assert.deepEqual([found.file, found.line], ["lib/tasks.ts", line], `${name} in ${file}`);
+  }
+  assert.deepEqual((await uses("app/ns.ts", "tasks = require", "tasks")).lines, ["app/ns.ts:2 tasks", "app/ns.ts:3 tasks"]);
+  assert.deepEqual((await uses("lib/tasks.ts", "function create", "create")).lines,
+    ["app/default.ts:2 create", "app/named.ts:2 create", "app/ns.ts:2 create", "app/use.js:2 create"]);
+  assert.deepEqual((await uses("lib/tasks.ts", "function remove", "remove")).lines, ["app/named.ts:3 drop", "app/ns.ts:3 drop"]);
 });
 
 test("mentions only types can place are checked first where the definition's module is named", async t => {

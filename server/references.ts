@@ -3,7 +3,7 @@ import ts from "typescript";
 import type { Reference } from "../src/references.ts";
 import type { RepositoryNames, ReviewSource } from "./definitions.ts";
 import {
-  assignedTo, assignedValue, commonJs, dotted, exportsProperty, identifierAt, isModuleExports, lineOf, moduleExports, requireBinding,
+  assignedTo, assignedValue, commonJs, dotted, exportsProperty, exportsWhole, identifierAt, lineOf, moduleExports, requireBinding,
   requireSpec, typedAt,
 } from "./package-definitions.ts";
 
@@ -298,9 +298,8 @@ function commonJsExported(value: ts.Expression) {
   const property = ts.isShorthandPropertyAssignment(parent) ? parent.name
     : ts.isPropertyAssignment(parent) && parent.initializer === value && (ts.isIdentifier(parent.name) || ts.isStringLiteral(parent.name))
       ? parent.name : undefined;
-  const targets = assignedTo(property ? parent.parent : value);
-  if (targets.some(isModuleExports)) return property ? property.text : "default";
-  return property ? undefined : targets.map(exportsProperty).find(name => name !== undefined);
+  if (exportsWhole(property ? parent.parent : value)) return property ? property.text : "default";
+  return property ? undefined : assignedTo(value).map(exportsProperty).find(name => name !== undefined);
 }
 
 // What a statement such as `exports.a = …` or `module.exports = { a: … }` assigns.
@@ -310,12 +309,12 @@ function assignedValues(statement: ts.Statement): ts.Expression[] {
 }
 
 // Another module can import the name: it's declared with `export`, exported by an `export` statement, or in a file
-// that assigns CommonJS exports, which only running it can tell.
+// that assigns CommonJS exports or TypeScript's `export = { … }`, which this doesn't read.
 function exported(ast: ts.SourceFile, declaration: ts.Node, name: string) {
   if (!ts.isExternalModule(ast) || commonJs.test(ast.text)) return true;
   if (ts.getCombinedModifierFlags(declaration as ts.Declaration) & ts.ModifierFlags.Export) return true;
-  return ast.statements.some(statement => ts.isExportAssignment(statement) && ts.isIdentifier(statement.expression)
-      && statement.expression.text === name
+  return ast.statements.some(statement => ts.isExportAssignment(statement)
+      && (ts.isIdentifier(statement.expression) ? statement.expression.text === name : !!statement.isExportEquals)
     || ts.isExportDeclaration(statement) && !statement.moduleSpecifier && !!statement.exportClause
       && ts.isNamedExports(statement.exportClause) && statement.exportClause.elements.some(e => (e.propertyName ?? e.name).text === name));
 }
