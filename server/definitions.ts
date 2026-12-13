@@ -2,14 +2,18 @@ import { posix } from "node:path";
 import ts from "typescript";
 import type { Mode } from "../src/types.ts";
 import { reviewSource, sourceHash } from "./review-source.ts";
+import { usesOf } from "./references.ts";
 import {
-  installedAt, installedExport, isBareSpecifier, isPackagePath, lineOf, linkedModule, propertyOwner, readInstalledFile, symbolAt,
-  typedAt, type PackageInfo,
+  declarationAt, identifierAt, installedAt, installedExport, isBareSpecifier, isPackagePath, linkedModule, propertyOwner, readInstalledFile,
+  scripts, symbolAt, typedAt, type PackageInfo, type RepoFiles,
 } from "./package-definitions.ts";
 
-const supported = /\.[cm]?[jt]sx?$/i;
 const notFound = (name: string) => new Error(`No definition found for “${name}”.`);
-type Location = { file: string; line: number; code: string; package?: PackageInfo };
+// `at` is where the declaration's name starts, when the walk through the repository found it.
+type Location = { file: string; line: number; code: string; package?: PackageInfo; at?: number };
+type Resolve = (from: string, spec: string) => string | undefined;
+export type ReviewSource = Awaited<ReturnType<typeof reviewSource>>;
+export type RepositoryNames = ReturnType<typeof repositoryNames>;
 
 // Lines split on \n alone, as Git and the browser count them.
 function position(code: string, line: number, column: number, name: string) {
@@ -43,58 +47,92 @@ function importedFrom(checker: ts.TypeChecker, token: ts.Identifier) {
   return spec && ts.isStringLiteral(spec) ? spec.text : undefined;
 }
 
-// Keep the compiler's view inside the selected Git revision or working tree, plus the packages
-// installed in the worktree. The host never loads project plugins or global compiler libraries.
-export async function functionDefinition(path: string, base: string, mode: Mode, side: string,
-  file: string, line: number, column: number, name: string, version: string) {
-  if (!["old", "new"].includes(side) || !supported.test(file) || !Number.isSafeInteger(line)
-    || !Number.isSafeInteger(column) || line < 1 || column < 0 || !name) throw notFound(name || "this call");
-  const { files, changes, read, editorTarget, diff, root } = await reviewSource({ path, base, mode, side, version });
-  let result: Location;
-  if (isPackagePath(file)) {
-    const { code } = readInstalledFile(root, file);
-    const found = installedAt(root, file, code, position(code, line, column, name), name).found;
-    if (!found) throw notFound(name);
-    result = found;
-  } else {
-    if (!files.has(file)) throw notFound(name);
-    result = await repositoryDefinition();
-  }
-  if (result.file === file && result.line === line) throw new Error(`“${name}” is defined on this line.`);
-  return {
-    ...result, paths: [...files], changes,
-    editorTarget: result.package ? sourceHash(result.code) : await editorTarget(result.file, result.code),
-    diff: result.package ? undefined : await diff(result.file),
+// The repository as the review shows it, each file read and compiled once, and what a name declares,
+// found by following imports the way the compiler would without types. Each file resolves imports with
+// its nearest tsconfig.json or jsconfig.json, with the configs it extends inside the repository. The host never
+// loads project plugins or global compiler libraries.
+export function repositoryNames({ files, read: readFile, readMany, root }: ReviewSource) {
+  const texts = new Map<string, Promise<string>>();
+  const read = (file: string) => {
+    let text = texts.get(file);
+    if (!text) texts.set(file, text = readFile(file));
+    return text;
+  };
+  // Files that won't load are left for `read`, which says why.
+  const preload = async (wanted: string[]) => {
+    const loaded = await readMany(wanted.filter(file => !texts.has(file)));
+    for (const [file, text] of loaded) if (!texts.has(file)) texts.set(file, Promise.resolve(text));
+  };
+  const compiled = new Map<string, Promise<{ text: string; ast: ts.SourceFile; checker: ts.TypeChecker }>>();
+  const compile = (p: string) => {
+    let entry = compiled.get(p);
+    if (!entry) compiled.set(p, entry = read(p).then(text => {
+      const ast = ts.createSourceFile(p, text, ts.ScriptTarget.Latest, true);
+      const compilerOptions = { allowJs: true, noLib: true, noResolve: true, types: [] };
+      let checker: ts.TypeChecker | undefined;
+      // Most files searched for a name are only read; the checker is built for those whose names get followed.
+      return { text, ast, get checker() {
+        return checker ??= ts.createProgram([p], compilerOptions, {
+          ...ts.createCompilerHost(compilerOptions), getCurrentDirectory: () => "",
+          fileExists: f => f === p, readFile: f => f === p ? text : undefined,
+          getSourceFile: f => f === p ? ast : undefined, writeFile() {},
+        }).getTypeChecker();
+      } };
+    }));
+    return entry;
+  };
+  const resolvers = new Map<string, Promise<Resolve>>();
+  const resolverFor = (file: string) => {
+    let dir = posix.dirname(file);
+    let config: string | undefined;
+    while (!(config = ["tsconfig.json", "jsconfig.json"].map(n => posix.join(dir, n)).find(p => files.has(p))) && dir !== ".")
+      dir = posix.dirname(dir);
+    const key = config ?? "";
+    let resolver = resolvers.get(key);
+    if (!resolver) resolvers.set(key, resolver = (async () => {
+      let settings: ts.CompilerOptions = { allowJs: true, moduleResolution: ts.ModuleResolutionKind.Bundler };
+      if (config) {
+        // The parser reads extended configs synchronously, so they're read first. A package one, such as
+        // @tsconfig/node20, is left out: those don't set paths.
+        const configs = new Map<string, string>();
+        const load = async (path: string): Promise<void> => {
+          const text = configs.has(path) || configs.size >= 8 ? undefined : await read(path).catch(() => undefined);
+          if (text === undefined) return;
+          configs.set(path, text);
+          for (const spec of [ts.parseConfigFileTextToJson(path, text).config?.extends ?? []].flat()) {
+            const base = typeof spec === "string" && spec.startsWith(".") ? posix.join(posix.dirname(path), spec) : "";
+            const extended = [base, base + ".json"].find(p => files.has(p));
+            if (extended) await load(extended);
+          }
+        };
+        await load(config);
+        const json = ts.parseConfigFileTextToJson(config, configs.get(config) ?? "").config ?? {};
+        const host = {
+          useCaseSensitiveFileNames: true, readDirectory: () => [],
+          fileExists: (p: string) => configs.has(p.slice(1)), readFile: (p: string) => configs.get(p.slice(1)),
+        };
+        settings = { ...settings, ...ts.parseJsonConfigFileContent(json, host, posix.join("/", dir), undefined, "/" + config).options };
+      }
+      const host = { fileExists: (p: string) => files.has(p.slice(1)), readFile: () => undefined };
+      const resolved = new Map<string, string | undefined>();
+      return (from: string, spec: string) => {
+        const key = posix.dirname(from) + "\0" + spec;
+        if (!resolved.has(key)) {
+          let target = ts.resolveModuleName(spec, "/" + from, settings, host).resolvedModule?.resolvedFileName.slice(1);
+          if (!target && isBareSpecifier(spec)) {
+            const linked = linkedModule(root, from, spec);
+            target = linked && files.has(linked) ? linked : undefined;
+          }
+          resolved.set(key, target);
+        }
+        return resolved.get(key);
+      };
+    })());
+    return resolver;
   };
 
-  async function repositoryDefinition(): Promise<Location> {
-    let dir = posix.dirname(file);
-    let options: ts.CompilerOptions = { allowJs: true, moduleResolution: ts.ModuleResolutionKind.Bundler };
-    while (true) {
-      const config = ["tsconfig.json", "jsconfig.json"].map(n => posix.join(dir, n)).find(p => files.has(p));
-      if (config) {
-        const parsed = ts.parseConfigFileTextToJson(config, await read(config)).config;
-        options = { ...options, ...ts.convertCompilerOptionsFromJson(parsed?.compilerOptions ?? {}, "/" + dir).options };
-        break;
-      }
-      if (dir === ".") break;
-      dir = posix.dirname(dir);
-    }
-    const linked = new Map<string, string | undefined>();
-    const modulePath = (from: string, spec: string) => {
-      const found = ts.resolveModuleName(spec, "/" + from, { ...options, baseUrl: options.baseUrl ?? (options.paths ? "/" + dir : undefined) }, {
-        fileExists: p => files.has(p.slice(1)), readFile: () => undefined,
-      }).resolvedModule;
-      if (found || !isBareSpecifier(spec)) return found?.resolvedFileName.slice(1);
-      const key = posix.dirname(from) + "\0" + spec;
-      if (!linked.has(key)) {
-        const target = linkedModule(root, from, spec);
-        linked.set(key, target && files.has(target) ? target : undefined);
-      }
-      return linked.get(key);
-    };
-    const code = await read(file);
-    const pos = position(code, line, column, name);
+  // What ⌘-click on `name` at `pos` in `file` finds by following imports alone.
+  async function resolve(file: string, pos: number, name: string) {
     // Imports that leave the repository, tried in installed packages once the repository has no answer.
     const hops: { from: string; spec: string; exported: string }[] = [];
     let origin: string | undefined;
@@ -104,16 +142,10 @@ export async function functionDefinition(path: string, base: string, mode: Mode,
     const visited = new Set<string>();
     async function lookup(p: string, exported?: string): Promise<Location | undefined> {
       const key = JSON.stringify([p, exported]);
-      if (visited.has(key) || visited.size >= 32 || !supported.test(p)) return;
+      if (visited.has(key) || visited.size >= 32 || !scripts.test(p)) return;
       visited.add(key);
-      const text = p === file ? code : await read(p);
-      const ast = ts.createSourceFile(p, text, ts.ScriptTarget.Latest, true);
-      const compilerOptions = { allowJs: true, noLib: true, noResolve: true, types: [] };
-      const checker = ts.createProgram([p], compilerOptions, {
-        ...ts.createCompilerHost(compilerOptions), getCurrentDirectory: () => "",
-        fileExists: f => f === p, readFile: f => f === p ? text : undefined,
-        getSourceFile: f => f === p ? ast : undefined, writeFile() {},
-      }).getTypeChecker();
+      const { text, ast, checker } = await compile(p);
+      const modulePath = await resolverFor(p);
       const follow = (spec: ts.Expression, id: string) => {
         if (!ts.isStringLiteral(spec)) return;
         const target = modulePath(p, spec.text);
@@ -134,11 +166,7 @@ export async function functionDefinition(path: string, base: string, mode: Mode,
           return matches.size === 1 ? [...matches.values()][0] : undefined;
         }
       } else {
-        const tokenAt = (node: ts.Node): ts.Identifier | undefined => {
-          if (ts.isIdentifier(node) && node.getStart(ast) === pos && node.text === name) return node;
-          return node.forEachChild(child => child.pos <= pos && pos < child.end ? tokenAt(child) : undefined);
-        };
-        const token = (clicked = tokenAt(ast));
+        const token = (clicked = identifierAt(ast, pos, name));
         if (!token) return;
         const spec = importedFrom(checker, token);
         if (spec && isBareSpecifier(spec) && !modulePath(p, spec)) origin = spec;
@@ -164,7 +192,7 @@ export async function functionDefinition(path: string, base: string, mode: Mode,
       if (ts.isImportClause(decl)) return follow(decl.parent.moduleSpecifier, "default");
       const implementation = symbol?.declarations?.find(d => ts.isFunctionLike(d) && "body" in d && d.body);
       const target = implementation ?? decl;
-      const found = { file: p, line: lineOf(text, target.getStart(ast)), code: text };
+      const found = { file: p, ...declarationAt(target, ast), code: text };
       if (exported === undefined && clicked && ts.getNameOfDeclaration(target) === clicked && propertyOwner(clicked)) {
         declared = found;
         return;
@@ -172,6 +200,76 @@ export async function functionDefinition(path: string, base: string, mode: Mode,
       return found;
     }
     const found = await lookup(file);
+    return { found, declared, hops, origin, clicked };
+  }
+
+  // The given files and the repository files they import, two levels deep, as the review shows them.
+  // Packages load only for the given files and their direct imports, which keeps SDKs imported
+  // somewhere deeper from swamping the lookup.
+  async function nearby(starts: string[], limit = 60): Promise<RepoFiles> {
+    const texts = new Map<string, string>();
+    for (const start of starts) texts.set(start, await read(start));
+    const packagesFrom = new Set(starts);
+    const imports = new Map<string, Resolve>();
+    let frontier = [...starts];
+    for (let depth = 0; depth < 2 && frontier.length; depth++) {
+      if (depth === 1) for (const direct of frontier) packagesFrom.add(direct);
+      for (const from of frontier) imports.set(from, await resolverFor(from));
+      const targets = [...new Set(frontier.flatMap(from => ts.preProcessFile(texts.get(from)!, true, true).importedFiles
+        .map(({ fileName }) => imports.get(from)!(from, fileName))))]
+        .filter((target): target is string => !!target && !texts.has(target) && scripts.test(target))
+        .slice(0, Math.max(0, limit - texts.size));
+      frontier = [];
+      for (let i = 0; i < targets.length; i += 8) {
+        await Promise.all(targets.slice(i, i + 8).map(async target => {
+          const text = await read(target).catch(() => undefined);
+          if (text === undefined) return;
+          texts.set(target, text);
+          frontier.push(target);
+        }));
+      }
+    }
+    for (const file of texts.keys()) if (!imports.has(file)) imports.set(file, await resolverFor(file));
+    return { texts, packagesFrom, resolve: (from, spec) => imports.get(from)?.(from, spec) };
+  }
+
+  return { read, preload, compile, resolve, nearby };
+}
+
+export async function functionDefinition(path: string, base: string, mode: Mode, side: string,
+  file: string, line: number, column: number, name: string, version: string) {
+  if (!["old", "new"].includes(side) || !scripts.test(file) || !Number.isSafeInteger(line)
+    || !Number.isSafeInteger(column) || line < 1 || column < 0 || !name) throw notFound(name || "this call");
+  const source = await reviewSource({ path, base, mode, side, version });
+  const { files, changes, editorTarget, diff, root } = source;
+  let result: Location;
+  if (isPackagePath(file)) {
+    const { code } = readInstalledFile(root, file);
+    const found = installedAt(root, file, code, position(code, line, column, name), name).found;
+    if (!found) throw notFound(name);
+    result = found;
+  } else {
+    if (!files.has(file)) throw notFound(name);
+    const names = repositoryNames(source);
+    const pos = position(await names.read(file), line, column, name);
+    result = await repositoryDefinition(names, pos);
+    // Clicked where it's defined, a name lists the places that use it instead: the declaration itself, or a prop or
+    // key whose type declares it on the same line. A use on that line, such as `x` in `(x) => x * 2`, isn't one.
+    const token = identifierAt((await names.compile(file)).ast, pos, name);
+    if (result.file === file && (result.at === pos || result.line === line && token && propertyOwner(token)))
+      return usesOf(source, names, file, line, pos, name);
+  }
+  if (result.file === file && result.line === line) throw new Error(`“${name}” is defined on this line.`);
+  const { at, ...location } = result;
+  return {
+    ...location, paths: [...files], changes,
+    editorTarget: result.package ? sourceHash(result.code) : await editorTarget(result.file, result.code),
+    diff: result.package ? undefined : await diff(result.file),
+  };
+
+  async function repositoryDefinition(names: RepositoryNames, pos: number): Promise<Location> {
+    const code = await names.read(file);
+    const { found, declared, hops, origin, clicked } = await names.resolve(file, pos, name);
     if (found) return found;
     let missing: string | undefined;
     for (const hop of hops) {
@@ -184,35 +282,9 @@ export async function functionDefinition(path: string, base: string, mode: Mode,
       if (installed.found) return installed.found;
       missing ??= installed.missing;
     }
-    const typed = typedAt(root, file, pos, name, await nearby());
-    if (typed.found) return typed.found;
+    const [typed] = typedAt(root, [{ file, pos, name }], await names.nearby([file]));
+    if (typed) return typed;
     if (declared && !ts.isJsxAttribute(clicked!.parent)) return declared;
     throw missing ? new Error(`“${name}” comes from ${missing}, which isn't installed in this worktree.`) : notFound(name);
-
-    // The clicked file and the repository files it imports, two levels deep, as the review shows them.
-    // Packages load only for the clicked file and its direct imports, which keeps SDKs imported
-    // somewhere deeper from swamping the lookup.
-    async function nearby() {
-      const texts = new Map([[file, code]]);
-      const packagesFrom = new Set([file]);
-      let frontier = [file];
-      for (let depth = 0; depth < 2 && frontier.length; depth++) {
-        if (depth === 1) for (const direct of frontier) packagesFrom.add(direct);
-        const targets = [...new Set(frontier.flatMap(from => ts.preProcessFile(texts.get(from)!, true, true).importedFiles
-          .map(({ fileName }) => modulePath(from, fileName))))]
-          .filter((target): target is string => !!target && !texts.has(target) && supported.test(target))
-          .slice(0, Math.max(0, 60 - texts.size));
-        frontier = [];
-        for (let i = 0; i < targets.length; i += 8) {
-          await Promise.all(targets.slice(i, i + 8).map(async target => {
-            const text = await read(target).catch(() => undefined);
-            if (text === undefined) return;
-            texts.set(target, text);
-            frontier.push(target);
-          }));
-        }
-      }
-      return { texts, packagesFrom, resolve: modulePath };
-    }
   }
 }

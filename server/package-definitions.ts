@@ -14,12 +14,26 @@ export type RepoFiles = {
 };
 
 // Lines split on \n alone, as Git and the browser count them; TypeScript also breaks at \r, U+2028 and U+2029.
-export function lineOf(text: string, pos: number) {
-  let line = 1;
-  for (let at = text.indexOf("\n"); at !== -1 && at < pos; at = text.indexOf("\n", at + 1)) line++;
-  return line;
+// Lines split on \n alone, as Git and the browser count them. Each file's line starts are found once: listing a
+// name's uses asks for the line of every mention.
+const lineStarts = new WeakMap<ts.SourceFile, number[]>();
+export function lineOf(file: ts.SourceFile, pos: number) {
+  let starts = lineStarts.get(file);
+  if (!starts) {
+    starts = [0];
+    for (let at = file.text.indexOf("\n"); at !== -1; at = file.text.indexOf("\n", at + 1)) starts.push(at + 1);
+    lineStarts.set(file, starts);
+  }
+  let low = 0;
+  for (let high = starts.length - 1; low < high;) {
+    const middle = (low + high + 1) >> 1;
+    if (starts[middle] <= pos) low = middle;
+    else high = middle - 1;
+  }
+  return low + 1;
 }
 
+export const scripts = /\.[cm]?[jt]sx?$/i;
 export const isPackagePath = (file: string) => file.split("/").includes("node_modules");
 export const isBareSpecifier = (spec: string) => !/^(\.{1,2}(\/|$)|\/|[a-z]+:\/\/)/i.test(spec);
 
@@ -122,13 +136,27 @@ function packageOf(installed: ReturnType<typeof installedFiles>, file: string): 
   return { name: relative(installed.top, file).split(sep).find(part => part !== "node_modules") ?? "package", version: "" };
 }
 
-const identifierAt = (file: ts.SourceFile, pos: number, name: string): ts.Identifier | undefined => {
+export const identifierAt = (file: ts.SourceFile, pos: number, name: string): ts.Identifier | undefined => {
   const visit = (node: ts.Node): ts.Identifier | undefined => {
     if (ts.isIdentifier(node) && node.getStart(file) === pos && node.text === name) return node;
-    return node.forEachChild(child => child.pos <= pos && pos < child.end ? visit(child) : undefined);
+    // A list's children are in order, so a long one, such as a large file's statements, is searched by halves.
+    return node.forEachChild(child => child.pos <= pos && pos < child.end ? visit(child) : undefined, children => {
+      for (let low = 0, high = children.length - 1; low <= high;) {
+        const middle = (low + high) >> 1;
+        if (children[middle].end <= pos) low = middle + 1;
+        else if (children[middle].pos > pos) high = middle - 1;
+        else return visit(children[middle]);
+      }
+    });
   };
   return visit(file);
 };
+
+// A declaration is where its name is, so a decorator above a method doesn't move it.
+export function declarationAt(node: ts.Node, file: ts.SourceFile) {
+  const at = (ts.getNameOfDeclaration(node as ts.Declaration) ?? node).getStart(file);
+  return { at, line: lineOf(file, at) };
+}
 
 // A prop, an object literal's key or a destructured name stands for a property of the type around it.
 export function propertyOwner(token: ts.Identifier) {
@@ -152,14 +180,16 @@ const extensions = [ts.Extension.Dts, ts.Extension.Dmts, ts.Extension.Dcts, ts.E
   ts.Extension.Mts, ts.Extension.Cts, ts.Extension.Jsx, ts.Extension.Js, ts.Extension.Mjs, ts.Extension.Cjs];
 const extensionOf = (path: string) => extensions.find(extension => path.endsWith(extension)) ?? ts.Extension.Ts;
 
-// `allow` limits which of the starting file's own imports may load from node_modules, so a click
-// never pulls in every package that file imports. Repository files come only from `repo`, never from disk.
-function resolveInstalled(root: string, start: { path: string; code: string; pos: number; name: string; installed?: boolean },
-  allow: (spec: string) => boolean, builtin: boolean, repo?: RepoFiles): Lookup {
+type Start = { path: string; code: string; pos: number; name: string; installed?: boolean };
+
+// One program over `roots`. `allow` limits which of the starting file's own imports may load from node_modules,
+// so a click never pulls in every package that file imports. Repository files come only from `repo`, never from disk.
+function compile(root: string, roots: string[], start: Start | undefined, allow: (spec: string) => boolean,
+  builtin: boolean, repo?: RepoFiles) {
   const installed = installedFiles(root);
   const cache = ts.createModuleResolutionCache(installed.top, name => name, options);
   const inRepo = (path: string) => repo?.texts.get(relative(installed.top, path).split(sep).join("/"));
-  const text = (path: string) => path === start.path ? start.code : inRepo(path);
+  const text = (path: string) => path === start?.path ? start.code : inRepo(path);
   let missing: string | undefined;
   // Caps one lookup however large the installed type graph is; whatever is left out reads as untyped.
   let room = { files: 1500, bytes: 16 << 20 };
@@ -194,19 +224,23 @@ function resolveInstalled(root: string, start: { path: string; code: string; pos
         };
         if (!isBareSpecifier(literal.text) || !repo.packagesFrom.has(from)) return { resolvedModule: undefined };
       }
-      if (containing === start.path && !allow(literal.text)) return { resolvedModule: undefined };
+      if (containing === start?.path && !allow(literal.text)) return { resolvedModule: undefined };
       const resolved = ts.resolveModuleName(literal.text, containing, settings, host, cache);
-      if (containing === start.path && !resolved.resolvedModule && !isBuiltin(literal.text)) missing = literal.text;
+      if (containing === start?.path && !resolved.resolvedModule && !isBuiltin(literal.text)) missing = literal.text;
       return resolved;
     }),
   };
-  const roots = [start.path];
   if (builtin) {
-    const node = ts.resolveTypeReferenceDirective("node", start.path, options, host).resolvedTypeReferenceDirective;
-    if (node?.resolvedFileName) roots.push(node.resolvedFileName);
+    const node = ts.resolveTypeReferenceDirective("node", roots[0], options, host).resolvedTypeReferenceDirective;
+    if (node?.resolvedFileName) roots = [...roots, node.resolvedFileName];
   }
   const program = ts.createProgram({ rootNames: roots, options, host });
-  const checker = program.getTypeChecker();
+  return { installed, inRepo, program, checker: program.getTypeChecker(), missing: () => missing };
+}
+
+// What a name in the program stands for, preferring a function's implementation to its overloads.
+// Undefined when it declares nothing.
+function locate({ installed, inRepo, program, checker }: ReturnType<typeof compile>, start: Start, repo?: RepoFiles): Lookup | undefined {
   const source = program.getSourceFile(start.path);
   const token = source && identifierAt(source, start.pos, start.name);
   let symbol = token && symbolAt(checker, token);
@@ -215,14 +249,19 @@ function resolveInstalled(root: string, start: { path: string; code: string; pos
     ? ts.getNameOfDeclaration(node as ts.Declaration) !== token
     : start.installed || node.getSourceFile() !== source);
   const target = declarations.find(node => ts.isFunctionLike(node) && "body" in node && node.body) ?? declarations[0];
-  if (!target) return { missing };
+  if (!target) return;
   const file = target.getSourceFile();
-  const line = lineOf(file.text, target.getStart(file));
+  const { line } = declarationAt(target, file);
   const local = file.fileName === start.path || inRepo(file.fileName) !== undefined;
   const real = local ? file.fileName : installed.realpath(file.fileName);
   if (!local && !installed.fileExists(real)) return {};
   const path = relative(installed.top, real).split(sep).join("/");
   return { found: local ? { file: path, line, code: file.text } : { file: path, line, code: file.text, package: packageOf(installed, real) } };
+}
+
+function resolveInstalled(root: string, start: Start, allow: (spec: string) => boolean, builtin: boolean): Lookup {
+  const compiled = compile(root, [start.path], start, allow, builtin);
+  return locate(compiled, start) ?? { missing: compiled.missing() };
 }
 
 const isBuiltin = (spec: string) => spec.startsWith("node:") || builtinModules.includes(spec);
@@ -246,11 +285,14 @@ export function installedAt(root: string, file: string, code: string, pos: numbe
     imported => spec === undefined ? true : imported === spec, spec !== undefined && isBuiltin(spec));
 }
 
-// Resolves a name with types, so `query.where` finds the method of whatever `query` is. Only the
-// repository files in `repo` load; imports of any other repository file resolve to nothing.
-export function typedAt(root: string, file: string, pos: number, name: string, repo: RepoFiles) {
+// Resolves names with types, so `query.where` finds the method of whatever `query` is, all in one program.
+// Only the repository files in `repo` load; imports of any other repository file resolve to nothing.
+export function typedAt(root: string, names: { file: string; pos: number; name: string }[], repo: RepoFiles) {
   const top = realpathSync(root);
-  const code = repo.texts.get(file)!;
-  const builtin = ts.preProcessFile(code, true, true).importedFiles.some(({ fileName }) => isBuiltin(fileName));
-  return resolveInstalled(root, { path: join(top, file), code, pos, name }, () => true, builtin, repo);
+  const files = [...new Set(names.map(({ file }) => file))];
+  const builtin = files.some(file =>
+    ts.preProcessFile(repo.texts.get(file)!, true, true).importedFiles.some(({ fileName }) => isBuiltin(fileName)));
+  const compiled = compile(root, files.map(file => join(top, file)), undefined, () => true, builtin, repo);
+  return names.map(({ file, pos, name }) =>
+    locate(compiled, { path: join(top, file), code: repo.texts.get(file)!, pos, name }, repo)?.found);
 }

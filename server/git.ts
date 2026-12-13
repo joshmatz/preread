@@ -1,4 +1,5 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { promisify } from "node:util";
 import { constants } from "node:fs";
 import {
@@ -85,6 +86,43 @@ const gitBlob = async (cwd: string, object: string) => {
   });
   return stdout;
 };
+const catFile = async (cwd: string, batch: string, objects: string[]) => {
+  const child = spawn(await executable, [...flags, "cat-file", batch], { ...options(cwd), stdio: ["pipe", "pipe", "ignore"] });
+  const closed = once(child, "close");
+  // A Git that exits early would otherwise fail the write and take the server down.
+  child.stdin.on("error", () => {});
+  child.stdin.end(objects.map((object) => object + "\n").join(""));
+  const chunks: Buffer[] = [];
+  for await (const chunk of child.stdout) chunks.push(chunk);
+  const [code] = await closed;
+  if (code !== 0) throw new Error("Git could not read the files.");
+  return Buffer.concat(chunks);
+};
+// Many blobs through two Git processes instead of two for each. A missing blob, or one over
+// `limit` bytes, comes back undefined.
+export async function gitBlobs(cwd: string, objects: string[], limit: number) {
+  const sizes = objects.length ? (await catFile(cwd, "--batch-check", objects)).toString("utf8").split("\n") : [];
+  const wanted = objects.filter((_, index) => {
+    const size = /^[0-9a-f]+ blob (\d+)$/.exec(sizes[index])?.[1];
+    return size !== undefined && Number(size) <= limit;
+  });
+  const output = wanted.length ? await catFile(cwd, "--batch", wanted) : Buffer.alloc(0);
+  const blobs = new Map<string, Buffer>();
+  let at = 0;
+  for (const object of wanted) {
+    const header = output.indexOf(10, at);
+    if (header === -1) break;
+    // A blob removed from the index since the size check comes back as one "missing" line with no contents.
+    const size = /^[0-9a-f]+ \w+ (\d+)$/.exec(output.toString("utf8", at, header))?.[1];
+    if (size === undefined) {
+      at = header + 1;
+      continue;
+    }
+    blobs.set(object, output.subarray(header + 1, header + 1 + Number(size)));
+    at = header + 1 + Number(size) + 1;
+  }
+  return objects.map((object) => blobs.get(object));
+}
 // Diffing the working tree refreshes stat-dirty index entries and rewrites the index even
 // with --no-optional-locks, so those reads use a private copy of the index.
 const withPrivateIndex = async <TResult>(

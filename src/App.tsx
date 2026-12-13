@@ -99,7 +99,7 @@ import {
   firstChange,
   type ContextModel,
 } from "./diff-context";
-import { DefinitionDialog, definitionButtons, useDefinitionModifier, definitionModifier, lookupDefinition, openSourceFile, type Definition, type Side } from "./DefinitionDialog";
+import { DefinitionDialog, definitionButtons, useDefinitionModifier, definitionModifier, followName, openSourceFile, type Definition, type Side } from "./DefinitionDialog";
 import { changeFrom, diffRows, drawDiff, insertedRows, rowAt } from "./draw-diff";
 import { diffSyntax, pathLanguage, type DiffSyntax } from "./highlight";
 import "./style.css";
@@ -719,8 +719,10 @@ function DiffView({
             const [side, line] = key.split(":");
             const file = side === "old" ? preview.file.oldPath ?? preview.file.path : preview.file.path;
             const params = new URLSearchParams({ ...source, file, side, line, column: token.dataset.column!, name: token.textContent! });
-            void lookupDefinition(params, token).then(data =>
-              data && setDefinition({ side: side as Side, data, id: Date.now() }));
+            void followName(params, token, data => setDefinition({ side: side as Side, data, id: Date.now() }), async reference => {
+              const data = await openSourceFile(new URLSearchParams({ ...source, side, file: reference.file }), token);
+              if (data) setDefinition({ side: side as Side, data: { ...data, line: reference.line }, id: Date.now() });
+            });
           }}
           tabIndex={-1} aria-label={`Diff for ${preview.file.path}${chunkIndex === undefined ? "" : `, section ${chunkIndex + 1}`}`} />
       )}

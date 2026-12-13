@@ -6,10 +6,16 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { explorerChanges, folderChanges, folderMark, rowTop } from "../src/SourceExplorer.tsx";
 import { functionDefinition } from "../server/definitions.ts";
+import { referenceBlocks, referenceFiles, type Reference } from "../src/references.ts";
 import { readInstalledFile } from "../server/package-definitions.ts";
 import { reviewSource, sourceHash } from "../server/review-source.ts";
 import { comparison } from "../server/git.ts";
 import type { ChangedFile, Mode } from "../src/types.ts";
+
+const opened = (found: Awaited<ReturnType<typeof functionDefinition>>) => {
+  if ("references" in found) throw new Error("The click landed on the definition itself.");
+  return found;
+};
 
 // A committed worktree with packages installed but ignored, as a real checkout has them.
 async function worktree(t: TestContext, files: Record<string, string>) {
@@ -24,15 +30,23 @@ async function worktree(t: TestContext, files: Record<string, string>) {
   git("add", ".");
   git("-c", "user.name=Reader", "-c", "user.email=test@example.test", "commit", "-m", "Base");
   const version = (await comparison(path, "main", "working")).version;
-  // Clicks `name` where it appears inside the first line containing `context`.
-  const click = (file: string, context: string, name: string) => {
+  // Where `name` appears inside the first line containing `context`.
+  const at = (file: string, context: string, name: string) => {
     const lines = files[file].split("\n");
     const line = lines.findIndex(text => text.includes(context));
     assert.notEqual(line, -1, `${context} is in ${file}`);
-    const column = lines[line].indexOf(context) + context.indexOf(name);
-    return functionDefinition(path, "main", "working", "new", file, line + 1, column, name, version);
+    return [file, line + 1, lines[line].indexOf(context) + context.indexOf(name), name] as const;
   };
-  return { path, click };
+  const lookup = (file: string, context: string, name: string) =>
+    functionDefinition(path, "main", "working", "new", ...at(file, context, name), version);
+  const click = async (file: string, context: string, name: string) => opened(await lookup(file, context, name));
+  const uses = async (file: string, context: string, name: string) => {
+    const found = await lookup(file, context, name);
+    assert.ok("references" in found, `${name} in ${context} is where it's defined`);
+    return { ...found, lines: found.references.map(({ file, line, text, marks }) =>
+      `${file}:${line} ${marks.map(([start, end]) => text.slice(start, end)).join(",")}`) };
+  };
+  return { path, click, uses };
 }
 
 const packages = {
@@ -68,7 +82,7 @@ test("follow an aliased call through a barrel in the selected version, respectin
   git("add", ".");
   await implementation("working");
   const lookup = async (mode: Mode, side: string, line = 2) =>
-    functionDefinition(path, "main", mode, side, "call.ts", line, 0, "show", (await comparison(path, "main", mode)).version);
+    opened(await functionDefinition(path, "main", mode, side, "call.ts", line, 0, "show", (await comparison(path, "main", mode)).version));
   for (const [mode, side, value] of [
     ["branch", "old", "base"], ["branch", "new", "head"], ["staged", "new", "index"], ["working", "new", "working"],
   ] as const) {
@@ -171,7 +185,7 @@ test("a changed file comes with its whole diff on each side that has it, so the 
   for (const [side, file] of [[after, "unchanged.ts"], [after, "removed.ts"], [before, "added.ts"]] as const)
     assert.equal(await side.diff(file), undefined, file);
 
-  const found = await functionDefinition(path, "main", "working", "new", "call.ts", 2, 0, "helper", version);
+  const found = opened(await functionDefinition(path, "main", "working", "new", "call.ts", 2, 0, "helper", version));
   assert.equal(found.file, "edited.ts");
   assert.deepEqual(found.diff, edited);
 });
@@ -195,7 +209,7 @@ test("a library call opens the installed package's source, even through a reposi
   await assert.rejects(click("call.ts", "gone();", "gone"), /“gone” comes from missing-package, which isn't installed/);
 
   const version = (await comparison(path, "main", "working")).version;
-  const inside = await functionDefinition(path, "main", "working", "new", "node_modules/plain/lib/index.js", 5, 9, "helper", version);
+  const inside = opened(await functionDefinition(path, "main", "working", "new", "node_modules/plain/lib/index.js", 5, 9, "helper", version));
   assert.equal(inside.file, "node_modules/plain/lib/index.js");
   assert.equal(inside.line, 1);
 });
@@ -219,8 +233,8 @@ test("a method call resolves through types to the package or repository file tha
   await assert.rejects(click("query.ts", "Object.keys", "keys"), /No definition found for “keys”/);
 });
 
-test("a constant, type, component or prop opens where it's defined, and a name defined on its own line says so", async t => {
-  const { click } = await worktree(t, {
+test("a constant, type, component or prop opens where it's defined, and lists its uses where it's defined", async t => {
+  const { click, uses } = await worktree(t, {
     "config.ts": "export const LIMIT = 20;\nexport interface Options {\n  mode: string;\n}\nexport enum Color { Red, Green }\n",
     "Child.tsx": "export function Child({ value }: { value: number }) {\n  return <b>{value}</b>;\n}\nexport const Group = { Item: Child };\n",
     "use.tsx": [
@@ -254,8 +268,11 @@ test("a constant, type, component or prop opens where it's defined, and a name d
     const found = await click("use.tsx", context, name);
     assert.deepEqual([found.file, found.line], [file, line], `${name} in ${context}`);
   }
-  await assert.rejects(click("use.tsx", "const total", "total"), /“total” is defined on this line/);
-  await assert.rejects(click("Child.tsx", "Child({ value }", "value"), /“value” is defined on this line/);
+  assert.deepEqual((await uses("config.ts", "const LIMIT", "LIMIT")).lines, ["use.tsx:4 LIMIT,LIMIT", "use.tsx:5 LIMIT", "use.tsx:10 LIMIT"]);
+  assert.deepEqual((await uses("config.ts", "interface Options", "Options")).lines, ["use.tsx:6 Options", "use.tsx:8 Options"]);
+  assert.deepEqual((await uses("use.tsx", "const total", "total")).lines, []);
+  assert.deepEqual((await uses("Child.tsx", "Child({ value }", "value")).lines,
+    ["Child.tsx:2 value", "use.tsx:10 value", "use.tsx:11 value"]);
 });
 
 test("installed files must stay inside the worktree's node_modules", async t => {
@@ -317,4 +334,197 @@ test("a workspace package resolves to its source in the review, and its link nev
   assert.throws(() => readInstalledFile(path, "node_modules/@org/shared/.env"), /can't be previewed/);
   assert.throws(() => readInstalledFile(path, "node_modules/@org/shared/package.json"), /can't be previewed/);
   assert.throws(() => readInstalledFile(path, "node_modules/self/.git/config"), /can't be previewed/);
+});
+
+test("a function clicked where it's defined lists every line that calls it, through barrels, renames and namespaces", async t => {
+  const { uses } = await worktree(t, {
+    "lib/format.ts": "export function format(value: string) {\n  return value.trim();\n}\nexport const twice = (value: string) => format(format(value));\nexport function unused() {}\n",
+    "lib/index.ts": 'export { format } from "./format";\nexport { format as show } from "./format";\n',
+    "app/direct.ts": 'import { format } from "../lib/format";\n// format the label\nconst label = "format";\nexport const title = format(label);\n',
+    "app/barrel.ts": 'import { format, show } from "../lib";\nexport const a = format("a");\nexport const b = show("b");\n',
+    "app/alias.ts": 'import { format as clean } from "../lib/format";\nexport const c = clean("c");\n',
+    "app/namespace.ts": 'import * as lib from "../lib/format";\nexport const d = lib.format("d");\n',
+    "app/other.ts": 'function format(value: string) {\n  return value;\n}\nexport const e = format("e");\n',
+    "app/shadow.ts": 'import { format } from "../lib/format";\nexport function run(format: (value: string) => string) {\n  return format("f");\n}\nexport const g = format("g");\n',
+  });
+  const format = await uses("lib/format.ts", "function format", "format");
+  assert.deepEqual(format.lines, [
+    "lib/format.ts:4 format,format", "app/alias.ts:2 clean", "app/barrel.ts:2 format", "app/barrel.ts:3 show",
+    "app/direct.ts:4 format", "app/namespace.ts:2 format", "app/shadow.ts:5 format",
+  ]);
+  assert.equal(format.references[0].text, "export const twice = (value: string) => format(format(value));");
+  assert.deepEqual(format.references.filter(({ file }) => ["lib/format.ts", "app/direct.ts"].includes(file))
+    .map(({ before, after }) => [before, after]), [["}", "export function unused() {}"], ['const label = "format";', undefined]]);
+  assert.deepEqual([format.calls, format.mentioned, format.searched], [true, 8, 8]);
+  const unused = await uses("lib/format.ts", "function unused", "unused");
+  assert.deepEqual([unused.references, unused.calls, unused.mentioned], [[], true, 1]);
+});
+
+test("a default export is found under each name it's imported or re-exported as", async t => {
+  const { uses } = await worktree(t, {
+    "components/Card.tsx": "export default function Card({ title }: { title: string }) {\n  return <h2>{title}</h2>;\n}\n",
+    "pages/home.tsx": 'import Tile from "../components/Card";\nexport const home = <Tile title="Home"></Tile>;\n',
+    "pages/index.ts": 'export { default as Panel } from "../components/Card";\n',
+    "pages/use.tsx": 'import { Panel } from "./index";\nexport const page = <Panel title="Use" />;\n',
+    "pages/named.tsx": 'import { default as Tile } from "../components/Card";\nexport const named = <Tile title="Named" />;\n',
+    "components/index.ts": 'export { default } from "./Card";\n',
+    "pages/barrel.tsx": 'import Thing from "../components";\nexport const barrel = <Thing title="Barrel" />;\n',
+  });
+  const card = await uses("components/Card.tsx", "function Card", "Card");
+  assert.deepEqual(card.lines, ["pages/barrel.tsx:2 Thing", "pages/home.tsx:2 Tile,Tile", "pages/named.tsx:2 Tile", "pages/use.tsx:2 Panel"]);
+  assert.equal(card.calls, false, "a component is used, not called");
+});
+
+test("a method's uses are placed through the types of the values they're called on", async t => {
+  const { uses } = await worktree(t, {
+    "box.ts": "export class Box {\n  open() {\n    return this.size();\n  }\n  size() {\n    return 1;\n  }\n}\nexport class Crate {\n  open() {\n    return 2;\n  }\n}\n",
+    "use.ts": 'import { Box, Crate } from "./box";\nconst box = new Box();\nconst other = new Crate();\nbox.open();\nother.open();\nnew Box().size();\n',
+  });
+  assert.deepEqual((await uses("box.ts", "  open() {", "open")).lines, ["use.ts:4 open"]);
+  assert.deepEqual((await uses("box.ts", "  size() {", "size")).lines, ["box.ts:3 size", "use.ts:6 size"]);
+});
+
+test("a property declared in a constructor, or filled by a method written in an object, is found through types", async t => {
+  const { uses } = await worktree(t, {
+    "service.ts": 'export class Service {\n  constructor(public name: string) {}\n  label() {\n    return this.name;\n  }\n}\n',
+    "handlers.ts": "export interface Handlers {\n  save(): number;\n  load: () => number;\n}\n",
+    "use.ts": [
+      'import { Service } from "./service";',
+      'import type { Handlers } from "./handlers";',
+      'export const title = new Service("n").name;',
+      "export const handlers: Handlers = {",
+      "  save() {",
+      "    return 1;",
+      "  },",
+      "  load: () => 2,",
+      "};",
+    ].join("\n") + "\n",
+  });
+  assert.deepEqual((await uses("service.ts", "public name", "name")).lines, ["service.ts:4 name", "use.ts:3 name"]);
+  assert.deepEqual((await uses("handlers.ts", "save()", "save")).lines, ["use.ts:5 save"]);
+  assert.deepEqual((await uses("handlers.ts", "load:", "load")).lines, ["use.ts:8 load"]);
+});
+
+test("a use on its definition's line says so, and a local is searched for only in its own file", async t => {
+  const { path, click, uses } = await worktree(t, {
+    "math.ts": [
+      "export const double = (x: number) => x * 2;",
+      "export const ids = (items: { id: number }[]) => items.map(item => item.id);",
+      "export class A { m() { return 1; } n() { return this.m(); } }",
+      "export function sum<T>(values: number[], extra?: T) {",
+      "  let total = 0;",
+      "  for (const value of values) total += value;",
+      "  return [total, extra];",
+      "}",
+    ].join("\n") + "\n",
+    "other.ts": "export const total = 1;\nexport const T = total;\n",
+  });
+  for (const [context, name] of [["x * 2", "x"], ["item.id", "item"], ["this.m()", "m"]] as const)
+    await assert.rejects(click("math.ts", context, name), new RegExp(`“${name}” is defined on this line`));
+  assert.deepEqual((await uses("math.ts", "(x: number)", "x")).lines, ["math.ts:1 x"]);
+  assert.deepEqual((await uses("math.ts", "m() { return 1", "m")).lines, ["math.ts:3 m"]);
+  for (const [context, name, lines] of [["let total", "total", ["math.ts:6 total", "math.ts:7 total"]], ["sum<T>", "T", ["math.ts:4 T"]]] as const) {
+    const found = await uses("math.ts", context, name);
+    assert.deepEqual([found.lines, found.mentioned], [lines, 1]);
+  }
+  // `submodule.recurse` in the reader's Git config makes Git refuse to search untracked files.
+  execFileSync("git", ["config", "submodule.recurse", "true"], { cwd: path, stdio: "pipe" });
+  assert.deepEqual((await uses("math.ts", "const double", "double")).lines, []);
+});
+
+test("a nested tsconfig that extends another keeps the paths it inherits", async t => {
+  const { click } = await worktree(t, {
+    "tsconfig.json": '{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}',
+    "src/workers/tsconfig.json": '{"extends":"../../tsconfig","compilerOptions":{"strict":true}}',
+    "src/lib/helper.ts": "export function helper() {\n  return 1;\n}\n",
+    "src/workers/job.ts": 'export { helper } from "@/lib/helper";\n',
+    "src/app.ts": 'import { helper } from "./workers/job";\nhelper();\n',
+  });
+  const found = await click("src/app.ts", "helper();", "helper");
+  assert.deepEqual([found.file, found.line], ["src/lib/helper.ts", 1]);
+});
+
+test("a function used through require, or re-exported as a default, is searched for under the right names", async t => {
+  const { uses } = await worktree(t, {
+    "lib/utils.js": "function format(value) {\n  return String(value);\n}\nexports.format = format;\n",
+    "app/use.js": 'const utils = require("../lib/utils");\nutils.format(1);\n',
+    "app/legacy.ts": 'import utils = require("../lib/utils");\nexport const label = utils.format(2);\n',
+    "lib/clean.ts": "function clean(value: string) {\n  return value.trim();\n}\nexport { clean as default };\n",
+    "app/clean.ts": 'import tidy from "../lib/clean";\ntidy("a");\n',
+    "app/one.ts": "export default 1;\n",
+    "app/two.ts": "export default 2;\n",
+    "index.ts": "export default function main() {}\n",
+    "app/main.ts": 'import main from "..";\nmain();\nexport const pi = Math.PI;\n',
+  });
+  const format = await uses("lib/utils.js", "function format", "format");
+  assert.deepEqual(format.lines, ["lib/utils.js:4 format", "app/legacy.ts:2 format", "app/use.js:2 format"]);
+  const clean = await uses("lib/clean.ts", "function clean", "clean");
+  assert.deepEqual([clean.lines, clean.mentioned], [["app/clean.ts:2 tidy"], 2]);
+  const main = await uses("index.ts", "function main", "main");
+  assert.deepEqual([main.lines, main.mentioned], [["app/main.ts:2 main"], 2]);
+});
+
+test("mentions only types can place are checked first where the definition's module is named", async t => {
+  const fillers = Object.fromEntries(Array.from({ length: 45 }, (_, i) => [`a/${i}.ts`, "export const empty = Object.create(null);\n"]));
+  const { uses } = await worktree(t, {
+    ...fillers,
+    "lib/tasks.ts": "export class Tasks {\n  create() {\n    return 1;\n  }\n}\n",
+    "z/use.ts": 'import { Tasks } from "../lib/tasks";\nnew Tasks().create();\n',
+  });
+  assert.deepEqual((await uses("lib/tasks.ts", "create() {", "create")).lines, ["z/use.ts:2 create"]);
+});
+
+test("a name too common to search every file is searched first where its module is named", async t => {
+  const fillers = Object.fromEntries(Array.from({ length: 401 }, (_, i) => [`a/${i}.ts`, "// create\n"]));
+  const { uses } = await worktree(t, {
+    ...fillers,
+    "lib/tasks.ts": "export function create() {}\n",
+    "z/use.ts": 'import * as tasks from "../lib/tasks";\ntasks.create();\n',
+  });
+  const create = await uses("lib/tasks.ts", "function create", "create");
+  assert.deepEqual([create.lines, create.searched, create.mentioned], [["z/use.ts:2 create"], 400, 403]);
+});
+
+test("each side of the comparison lists the uses in its own version", async t => {
+  const path = await realpath(await mkdtemp(join(tmpdir(), "references-")));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: path, stdio: "pipe" });
+  git("init", "-b", "main");
+  await writeFile(join(path, "lib.ts"), 'export function greet() {\n  return "hi";\n}\n');
+  await writeFile(join(path, "a.ts"), 'import { greet } from "./lib";\ngreet();\n');
+  git("add", ".");
+  git("-c", "user.name=Reader", "-c", "user.email=test@example.test", "commit", "-m", "Base");
+  await writeFile(join(path, "a.ts"), "export {};\n");
+  await writeFile(join(path, "b.ts"), 'import { greet } from "./lib";\nexport const b = greet();\n');
+  const version = (await comparison(path, "main", "working")).version;
+  const lines = async (side: string) => {
+    const found = await functionDefinition(path, "main", "working", side, "lib.ts", 1, 16, "greet", version);
+    return "references" in found ? found.references.map(({ file, line }) => `${file}:${line}`) : found.file;
+  };
+  assert.deepEqual(await lines("old"), ["a.ts:2"]);
+  assert.deepEqual(await lines("new"), ["b.ts:2"]);
+});
+
+test("a file's uses show the lines around them, as blocks that share touching lines and drop the indent they share", () => {
+  const use = (line: number, text: string, marks: [number, number][], before?: string, after?: string) =>
+    ({ file: "a.ts", line, text, marks, before, after });
+  const blocks = (references: Reference[], lead?: number) => referenceBlocks(references, lead).map(rows => rows.map(({ line, parts, reference }) =>
+    `${line}${reference ? ">" : " "}${parts.map(part => part.marked ? `[${part.text}]` : part.text).join("")}`));
+  assert.deepEqual(blocks([
+    use(1, "format(a);", [[0, 6]], undefined, "format(b);"),
+    use(2, "format(b);", [[0, 6]], "format(a);", "if (c) {"),
+    use(4, "  format(c);", [[2, 8]], "if (c) {", "}"),
+    use(9, "    return format(d);", [[11, 17]], "", "  }"),
+  ]), [
+    ["1>[format](a);", "2>[format](b);", "3 if (c) {", "4>  [format](c);", "5 }"],
+    ["8 ", "9>  return [format](d);", "10 }"],
+  ]);
+  assert.deepEqual(blocks([use(1, "    return format(format(value));", [[11, 17], [18, 24]])]), [["1>return [format]([format](value));"]]);
+  // A use far along its line starts after a space a little before it, or at the use when there's none.
+  const long = "      " + "x".repeat(60);
+  assert.deepEqual(blocks([use(5, long + " + format(a)", [[69, 75]], "    {", "    }")], 10), [["4 {", "5>…+ [format](a)", "6 }"]]);
+  assert.deepEqual(blocks([use(5, long + "+format(a)", [[67, 73]])], 10), [["5>…[format](a)"]]);
+  const reference = (file: string, line: number) => ({ file, line, text: "", marks: [] });
+  assert.deepEqual(referenceFiles([reference("b.ts", 1), reference("b.ts", 3), reference("a.ts", 2)])
+    .map(([file, lines]) => [file, lines.map(({ line }) => line)]), [["b.ts", [1, 3]], ["a.ts", [2]]]);
 });

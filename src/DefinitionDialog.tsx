@@ -12,6 +12,7 @@ import { displayedPatch } from "./whitespace-diff";
 import { AUTO_RENDER_LINES, diffSize } from "./diff-size";
 import { firstChange } from "./diff-context";
 import { definitionNames } from "./definition-names";
+import { referenceBlocks, referenceFiles, type Reference, type References } from "./references";
 import { diffSyntax } from "./highlight";
 import { LineType, type DiffFile } from "diff2html/lib/types";
 
@@ -131,12 +132,120 @@ function showDefinitionHint(anchor: Element, text: string, busy = false) {
   };
 }
 
+let closeReferences = () => {};
+// A list of the places that use a name, under it and in the top layer like the hint. Inside an open
+// viewer it joins the dialog, which leaves anything outside it inert.
+function showReferences(anchor: HTMLElement, { name, calls, references, mentioned, searched, changes }: References,
+  jump: (reference: Reference) => void) {
+  closeReferences();
+  // The diff redrew while the lookup ran, so the name clicked is gone.
+  if (!anchor.isConnected) return;
+  const element = <K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text = "") => {
+    const node = document.createElement(tag);
+    node.className = className;
+    node.textContent = text;
+    return node;
+  };
+  const panel = element("div", "popover reference-list");
+  panel.popover = "auto";
+  panel.setAttribute("role", "dialog");
+  panel.setAttribute("aria-label", (calls ? "Calls to " : "Uses of ") + name);
+  const count = references.length;
+  panel.append(element("p", "reference-heading", `${calls ? "Called" : "Used"} in ${count} ${count === 1 ? "place" : "places"}`));
+  const marks = explorerChanges(changes);
+  for (const [file, lines] of referenceFiles(references)) {
+    const group = element("section", "reference-file");
+    const heading = element("h3");
+    const slash = file.lastIndexOf("/") + 1;
+    heading.title = file;
+    heading.append(element("span", "reference-folder", file.slice(0, slash)), element("span", "reference-name", file.slice(slash)));
+    const change = marks.get(file);
+    if (change) {
+      group.dataset.change = change.mark;
+      heading.title += " · " + change.label;
+      heading.append(element("span", "tree-badge", change.mark));
+    }
+    group.append(heading);
+    // The line that uses the name opens it; the lines around it only show where it sits.
+    for (const rows of referenceBlocks(lines)) {
+      const block = element("div", "reference-block");
+      for (const { line, parts, reference } of rows) {
+        const row = reference ? element("button", "reference") : element("div", "reference-context");
+        const code = element("code");
+        for (const part of parts) code.append(part.marked ? element("mark", "", part.text) : part.text);
+        row.append(element("span", "reference-line", String(line)), code);
+        if (reference) {
+          (row as HTMLButtonElement).type = "button";
+          row.addEventListener("click", () => {
+            panel.hidePopover();
+            jump(reference);
+          });
+        }
+        block.append(row);
+      }
+      group.append(block);
+    }
+    panel.append(group);
+  }
+  if (searched < mentioned)
+    panel.append(element("p", "reference-note", `Searched ${searched} of the ${mentioned} files that mention “${name}”.`));
+  const rows = [...panel.querySelectorAll<HTMLElement>(".reference")];
+  panel.addEventListener("keydown", event => {
+    const at = rows.indexOf(document.activeElement as HTMLElement);
+    const to = ({ ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: rows.length - 1 } as Record<string, number>)[event.key];
+    if (to === undefined || event.altKey || event.metaKey || event.ctrlKey) return;
+    event.preventDefault();
+    rows[Math.max(0, Math.min(rows.length - 1, to))].focus();
+  });
+  // Tabbing out closes the list, as it would leave it behind under the code.
+  panel.addEventListener("focusout", event => {
+    const next = event.relatedTarget as Node | null;
+    if (next && !panel.contains(next)) panel.hidePopover();
+  });
+  const place = () => {
+    if (!anchor.isConnected) return panel.hidePopover();
+    const bounds = anchor.getBoundingClientRect();
+    const width = Math.min(560, innerWidth - 16);
+    const below = innerHeight - bounds.bottom - 14;
+    const above = bounds.top - 14;
+    const cap = Math.max(440, innerHeight * 0.6);
+    const height = Math.min(panel.scrollHeight, cap);
+    const down = below >= height || below >= above;
+    const room = Math.min(cap, Math.max(120, down ? below : above));
+    Object.assign(panel.style, {
+      width: `${width}px`,
+      maxHeight: `${room}px`,
+      left: `${Math.max(8, Math.min(bounds.left - 12, innerWidth - width - 8))}px`,
+      top: `${down ? bounds.bottom + 6 : Math.max(8, bounds.top - 6 - Math.min(height, room))}px`,
+    });
+  };
+  const back = document.activeElement;
+  panel.addEventListener("toggle", event => {
+    if ((event as ToggleEvent).newState !== "closed") return;
+    removeEventListener("resize", place);
+    removeEventListener("scroll", place, true);
+    const focusLost = !document.activeElement || document.activeElement === document.body || panel.contains(document.activeElement);
+    panel.remove();
+    if (focusLost && back instanceof HTMLElement && back.isConnected) back.focus({ preventScroll: true });
+  });
+  ([...document.querySelectorAll("dialog")].filter(dialog => dialog.matches(":modal")).at(-1) ?? document.body).append(panel);
+  panel.showPopover();
+  place();
+  addEventListener("resize", place);
+  addEventListener("scroll", place, true);
+  rows[0]?.focus({ preventScroll: true });
+  closeReferences = () => {
+    if (panel.matches(":popover-open")) panel.hidePopover();
+  };
+}
+
 let pendingLookup: AbortController | null = null;
 const cancelLookup = () => {
   pendingLookup?.abort();
   dismissHint();
+  closeReferences();
 };
-async function lookup(url: string, anchor: HTMLElement, waiting: string, failed: string) {
+async function lookup<T>(url: string, anchor: HTMLElement, waiting: string, failed: string) {
   pendingLookup?.abort();
   const controller = (pendingLookup = new AbortController());
   dismissHint();
@@ -147,7 +256,7 @@ async function lookup(url: string, anchor: HTMLElement, waiting: string, failed:
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || failed);
     dismissHint();
-    return data as Definition;
+    return data as T;
   } catch (error) {
     if (!controller.signal.aborted) showDefinitionHint(anchor, error instanceof Error ? error.message : failed);
     return null;
@@ -157,10 +266,21 @@ async function lookup(url: string, anchor: HTMLElement, waiting: string, failed:
     if (pendingLookup === controller) pendingLookup = null;
   }
 }
-export const lookupDefinition = (params: URLSearchParams, anchor: HTMLElement) =>
-  lookup("/api/definition?" + params, anchor, "Finding definition…", "No definition found.");
+// A name opens where it's defined. Clicked where it's defined, it lists the places that use it instead.
+export async function followName(params: URLSearchParams, anchor: HTMLElement,
+  open: (definition: Definition) => void, jump: (reference: Reference) => void) {
+  const found = await lookup<Definition | References>("/api/definition?" + params, anchor,
+    "Finding definition…", "No definition found.");
+  if (!found) return;
+  if (!("references" in found)) return open(found);
+  if (found.references.length) return showReferences(anchor, found, jump);
+  const nothing = found.calls ? `Nothing calls “${found.name}”` : `Nothing uses “${found.name}”`;
+  showDefinitionHint(anchor, found.searched < found.mentioned
+    ? `${nothing} in the first ${found.searched} of the ${found.mentioned} files that mention it.`
+    : `${nothing} ${params.get("side") === "old" ? "in the base version" : "in this worktree"}.`);
+}
 export const openSourceFile = (params: URLSearchParams, anchor: HTMLElement) =>
-  lookup("/api/source-file?tree=1&" + params, anchor, "Opening the file…", "Could not open the file.");
+  lookup<Definition>("/api/source-file?tree=1&" + params, anchor, "Opening the file…", "Could not open the file.");
 
 function useRead<T>(url: string) {
   const [state, setState] = useState<{ url: string; data?: T; error?: string }>();
@@ -463,11 +583,11 @@ export function DefinitionDialog({ source, side, initial, change, split, wrap, i
   async function follow(token: HTMLElement, at = { file: place.file, side: place.side, line: Number(token.dataset.line) }) {
     const target = new URLSearchParams({ ...source, file: at.file, side: at.side, line: String(at.line),
       column: token.dataset.column!, name: token.textContent! });
-    const data = await lookupDefinition(target, token);
-    if (!data) return;
-    setFiles(previous => new Map(previous).set(placeKey(data.file, at.side), data));
-    if (data.package) setInstalled(previous => previous.includes(data.file) ? previous : [...previous, data.file]);
-    go({ file: data.file, side: at.side, line: data.line });
+    await followName(target, token, data => {
+      setFiles(previous => new Map(previous).set(placeKey(data.file, at.side), data));
+      if (data.package) setInstalled(previous => previous.includes(data.file) ? previous : [...previous, data.file]);
+      go({ file: data.file, side: at.side, line: data.line });
+    }, reference => go({ file: reference.file, side: at.side, line: reference.line }));
   }
   // Selected text on one line becomes the query, as in an editor.
   function openFind() {
